@@ -39,7 +39,10 @@ from hyperspy.axes import (  # noqa: E402
     UniformDataAxis,
 )
 from hyperspy.decorators import lazifyTestClass  # noqa: E402
-from hyperspy.exceptions import VisibleDeprecationWarning  # noqa: E402
+from hyperspy.exceptions import (  # noqa: E402
+    UnsafeLegacyContent,
+    VisibleDeprecationWarning,
+)
 from hyperspy.misc.test_utils import sanitize_dict as san_dict  # noqa: E402
 
 from rsciio._hierarchical import get_signal_chunks  # noqa: E402
@@ -981,8 +984,14 @@ def test_load_missing_extension(caplog):
     with pytest.warns(UserWarning):
         s = hs.load(path)
     assert "This file contains a signal provided by the hspy_ext_missing" in caplog.text
-    with pytest.raises(ImportError):
-        _ = s.models.restore("a")
+
+    # HyperSpy rejects pickled components by default. This fixture is trusted,
+    # so also check the missing-extension error with opt-in enabled.
+    with pytest.raises(UnsafeLegacyContent, match="MyComponent"):
+        s.models.restore("a")
+
+    with pytest.raises(ImportError, match="hspy_ext_missing"):
+        s.models.restore("a", trusted=True)
 
 
 @zspy_marker

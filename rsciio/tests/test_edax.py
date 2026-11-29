@@ -19,7 +19,6 @@
 import gc
 import hashlib
 import os
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -34,7 +33,6 @@ requests = pytest.importorskip("requests", reason="requests not installed")
 
 TEST_DATA_PATH = Path(__file__).parent / "data" / "edax"
 ZIPF = TEST_DATA_PATH / "edax_files.zip"
-TMP_DIR = tempfile.TemporaryDirectory()
 TEST_FILES_OK = os.path.isfile(ZIPF)
 REASON = ""
 SHA256SUM = "e217c71efbd208da4b52e9cf483443f9da2175f2924a96447ed393086fe32008"
@@ -64,29 +62,29 @@ if not TEST_FILES_OK:
         REASON = "download of EDAX test files failed: %s" % e
 
 
-def setup_module():
-    if TEST_FILES_OK:
-        with zipfile.ZipFile(ZIPF, "r") as zipped:
-            zipped.extractall(TMP_DIR.name)
-
-
 pytestmark = pytest.mark.skipif(not TEST_FILES_OK, reason=REASON)
 
 
-def teardown_module():
-    TMP_DIR.cleanup()
+@pytest.fixture(scope="module")
+def edax_data(tmp_path_factory):
+    # Lazy reads can leave files memory-mapped after a test finishes. Let pytest
+    # retain the directory until the worker exits instead of deleting it at
+    # module teardown, when Windows may still have files open.
+    directory = tmp_path_factory.mktemp("edax")
+    with zipfile.ZipFile(ZIPF, "r") as zipped:
+        zipped.extractall(directory)
+    return directory
 
 
 class TestSpcSpectrum_v061_xrf:
+    @pytest.fixture(scope="class", autouse=True)
     @classmethod
-    def setup_class(cls):
-        cls.spc = hs.load(os.path.join(TMP_DIR.name, "spc0_61-ipr333_xrf.spc"))
+    def load_spectra(cls, edax_data):
+        cls.spc = hs.load(edax_data / "spc0_61-ipr333_xrf.spc")
         cls.spc_loadAll = hs.load(
-            os.path.join(TMP_DIR.name, "spc0_61-ipr333_xrf.spc"), load_all_spc=True
+            edax_data / "spc0_61-ipr333_xrf.spc", load_all_spc=True
         )
-
-    @classmethod
-    def teardown_class(cls):
+        yield
         del cls.spc, cls.spc_loadAll
         gc.collect()
 
@@ -204,15 +202,12 @@ class TestSpcSpectrum_v061_xrf:
 
 
 class TestSpcSpectrum_v070_eds:
+    @pytest.fixture(scope="class", autouse=True)
     @classmethod
-    def setup_class(cls):
-        cls.spc = hs.load(os.path.join(TMP_DIR.name, "single_spect.spc"))
-        cls.spc_loadAll = hs.load(
-            os.path.join(TMP_DIR.name, "single_spect.spc"), load_all_spc=True
-        )
-
-    @classmethod
-    def teardown_class(cls):
+    def load_spectra(cls, edax_data):
+        cls.spc = hs.load(edax_data / "single_spect.spc")
+        cls.spc_loadAll = hs.load(edax_data / "single_spect.spc", load_all_spc=True)
+        yield
         del cls.spc, cls.spc_loadAll
         gc.collect()
 
@@ -310,12 +305,11 @@ class TestSpcSpectrum_v070_eds:
 
 
 class TestSpdMap_070_eds:
+    @pytest.fixture(scope="class", autouse=True)
     @classmethod
-    def setup_class(cls):
-        cls.spd = hs.load(os.path.join(TMP_DIR.name, "spd_map.spd"), convert_units=True)
-
-    @classmethod
-    def teardown_class(cls):
+    def load_map(cls, edax_data):
+        cls.spd = hs.load(edax_data / "spd_map.spd", convert_units=True)
+        yield
         del cls.spd
         gc.collect()
 
@@ -456,14 +450,11 @@ class TestSpdMap_070_eds:
 
 
 class TestSpdMap_061_xrf:
+    @pytest.fixture(scope="class", autouse=True)
     @classmethod
-    def setup_class(cls):
-        cls.spd = hs.load(
-            os.path.join(TMP_DIR.name, "spc0_61-ipr333_xrf.spd"), convert_units=True
-        )
-
-    @classmethod
-    def teardown_class(cls):
+    def load_map(cls, edax_data):
+        cls.spd = hs.load(edax_data / "spc0_61-ipr333_xrf.spd", convert_units=True)
+        yield
         del cls.spd
         gc.collect()
 
@@ -603,14 +594,11 @@ class TestSpdMap_061_xrf:
 
 
 class TestLsdLineScan:
+    @pytest.fixture(scope="class", autouse=True)
     @classmethod
-    def setup_class(cls):
-        cls.lsd = hs.load(
-            os.path.join(TMP_DIR.name, "line_scan.lsd"), convert_units=True
-        )
-
-    @classmethod
-    def teardown_class(cls):
+    def load_linescan(cls, edax_data):
+        cls.lsd = hs.load(edax_data / "line_scan.lsd", convert_units=True)
+        yield
         del cls.lsd
         gc.collect()
 
@@ -711,9 +699,9 @@ def test_unsupported_extension():
 
 
 @pytest.mark.parametrize("fname", ["single_spect.spc", "spd_map.spd"])
-def test_lazy_loading(fname):
-    spc = hs.load(os.path.join(TMP_DIR.name, fname))
-    spc_lazy = hs.load(os.path.join(TMP_DIR.name, fname), lazy=True)
+def test_lazy_loading(fname, edax_data):
+    spc = hs.load(edax_data / fname)
+    spc_lazy = hs.load(edax_data / fname, lazy=True)
     assert spc_lazy._lazy
 
     spc_lazy.compute()
@@ -721,9 +709,9 @@ def test_lazy_loading(fname):
     np.testing.assert_allclose(spc_lazy.data, spc.data)
 
 
-def test_lazy_loading_linescan():
-    lsd = hs.load(os.path.join(TMP_DIR.name, "line_scan.lsd"))
-    lsd_lazy = hs.load(os.path.join(TMP_DIR.name, "line_scan.lsd"), lazy=True)
+def test_lazy_loading_linescan(edax_data):
+    lsd = hs.load(edax_data / "line_scan.lsd")
+    lsd_lazy = hs.load(edax_data / "line_scan.lsd", lazy=True)
     assert lsd_lazy._lazy
 
     lsd_lazy.compute()

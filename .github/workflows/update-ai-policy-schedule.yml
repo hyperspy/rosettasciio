@@ -1,0 +1,20 @@
+name: Schedule AI policy updates
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: ai-policy-update-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  update-policy:
+    uses: hyperspy/.github/.github/workflows/update-ai-policy.yml@main
+    with:
+      tooling_ref: main

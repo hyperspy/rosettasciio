@@ -12,7 +12,7 @@ dependencies:
 - pytest
 - pytest-xdist
 - pytest-rerunfailures
-- hyperspy-base >=2.0
+- hyperspy-base >=2.6.0
 - setuptools-scm
 - sparse
 - tifffile>=2022.7.28,!=2026.2.24

@@ -25,10 +25,10 @@ from packaging.version import Version
 try:
     import hyperspy
 
-    if Version(hyperspy.__version__) < Version("2.0.dev"):
+    if Version(hyperspy.__version__) < Version("2.6.0"):
         raise Exception(
-            "To run the test suite using hyperspy, \
-            hyperspy 2.0 or higher is required."
+            "To run the test suite using hyperspy, "
+            "hyperspy 2.6.0 or higher is required."
         )
 except ImportError:
     pass

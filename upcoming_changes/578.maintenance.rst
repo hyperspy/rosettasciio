@@ -1,0 +1,2 @@
+Automatically propose AI policy updates and fix the pre-commit check for AI
+``Co-authored-by`` trailers on Windows.

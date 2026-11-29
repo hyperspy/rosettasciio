@@ -140,11 +140,15 @@ The pre-commit hooks cover:
 * Check spelling using ``codespell``
 * Update test data registry (Unix only)
 * Block AI ``Co-authored-by:`` trailers at the commit-msg stage
-* Keep the pinned HyperSpy AI policy block in ``AGENTS.md`` synchronized
 
 These can be run locally by using `pre-commit <https://pre-commit.com>`__.
 Alternatively, the comment ``pre-commit.ci autofix`` can be added to a PR to fix the formatting
 using `pre-commit.ci`_.
+
+The ``compliance`` workflow checks that the AI policy block in ``AGENTS.md``
+matches the shared policy. A separate workflow checks daily at 03:17 UTC and
+can also be run manually. It opens or updates a pull request when the block
+needs updating; the block is updated when that pull request is merged.
 
 .. _defining-plugins:
 

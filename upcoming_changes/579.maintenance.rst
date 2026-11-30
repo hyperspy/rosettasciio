@@ -1,0 +1,2 @@
+Require HyperSpy 2.6 or newer when running the test suite with HyperSpy and
+update the missing-extension test for its model-restoration security checks.

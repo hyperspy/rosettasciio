@@ -43,6 +43,27 @@ from hyperspy.decorators import lazifyTestClass  # noqa: E402
 from hyperspy.exceptions import VisibleDeprecationWarning  # noqa: E402
 from hyperspy.misc.test_utils import sanitize_dict as san_dict  # noqa: E402
 
+
+def xfail_zarr3_ragged(request, file):
+    """Ragged strings, lists and mixed shapes need zarr 2 object codecs.
+
+    Under zarr 3 the zspy writer must refuse them with NotImplementedError;
+    strict, so these start failing once that is lifted.
+    """
+    try:
+        from rsciio.zspy._compat import ZARR_V3
+    except ImportError:
+        return
+    if ZARR_V3 and str(file).endswith("zspy"):
+        request.applymarker(
+            pytest.mark.xfail(
+                raises=NotImplementedError,
+                strict=True,
+                reason="ragged arrays not CSR-encodable need zarr<3 for zspy",
+            )
+        )
+
+
 from rsciio._hierarchical import get_signal_chunks  # noqa: E402
 
 TEST_DATA_PATH = Path(__file__).parent / "data" / "hspy"
@@ -817,7 +838,8 @@ class TestPermanentMarkersIO:
         s2.plot()
 
     @zspy_marker
-    def test_texts_markers(self, tmp_path, file):
+    def test_texts_markers(self, tmp_path, file, request):
+        xfail_zarr3_ragged(request, file)
         # h5py doesn't support numpy unicode dtype and when saving ragged
         # array with
         fname = tmp_path / file
@@ -858,7 +880,8 @@ class TestPermanentMarkersIO:
 
 @zspy_marker
 @pytest.mark.parametrize("use_list", [True, False])
-def test_saving_ragged_array_string(tmp_path, file, use_list):
+def test_saving_ragged_array_string(tmp_path, file, request, use_list):
+    xfail_zarr3_ragged(request, file)
     # h5py doesn't support numpy unicode dtype and when saving ragged
     # array, we need to change the array dtype
     fname = tmp_path / file
@@ -880,7 +903,8 @@ def test_saving_ragged_array_string(tmp_path, file, use_list):
 
 
 @zspy_marker
-def test_saving_ragged_array_single_string(tmp_path, file):
+def test_saving_ragged_array_single_string(tmp_path, file, request):
+    xfail_zarr3_ragged(request, file)
     fname = tmp_path / file
 
     string_data = np.empty((2, 5), dtype=object)
@@ -981,7 +1005,7 @@ def test_save_ragged_dim(tmp_path, file, nav_dim, lazy):
 def test_save_ragged_array_csr_lazy_read(tmp_path, file):
     # A uniform-trailing-shape numeric ragged array (e.g. one (N_i, 2) array
     # of vectors per position) is written using the dense CSR encoding
-    # (see ZARR_V3_PLAN.md "Phase 3b"). Written eagerly, it must still be
+    # (see `flatten_to_csr`). Written eagerly, it must still be
     # readable back lazily.
     rng = np.random.default_rng(0)
     nav_shape = (7, 5)
@@ -1022,7 +1046,8 @@ def test_save_ragged_array_csr_all_empty(tmp_path, file):
 
 
 @zspy_marker
-def test_save_ragged_array_csr_fallback(tmp_path, file):
+def test_save_ragged_array_csr_fallback(tmp_path, file, request):
+    xfail_zarr3_ragged(request, file)
     # Ragged arrays with heterogeneous per-cell shapes don't fit the CSR
     # encoding and must still round-trip through the generic (per-cell
     # object-dtype) fallback encoding.
@@ -1106,7 +1131,8 @@ def test_rewrite_csr_key_clears_stale_state(tmp_path, file):
 
 
 @zspy_marker
-def test_rewrite_csr_key_with_heterogeneous_ragged(tmp_path, file):
+def test_rewrite_csr_key_with_heterogeneous_ragged(tmp_path, file, request):
+    xfail_zarr3_ragged(request, file)
     # Overwriting a CSR-encoded key with ragged data that only the generic
     # encoding can represent must succeed: the existing dense dataset has a
     # different shape, so it has to be deleted and recreated.

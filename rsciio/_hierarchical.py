@@ -99,7 +99,7 @@ def unflatten_data(data, shape, is_hdf5=False):
 # per-cell codec overhead entirely and lets `values` be chunked/compressed
 # like any ordinary array. Falls back to `flatten_data`/`unflatten_data` above
 # for anything that doesn't fit (ragged strings, heterogeneous shapes, mixed
-# dtypes). See ZARR_V3_PLAN.md, "Phase 3b".
+# dtypes).
 
 # Rough number of dask blocks the CSR reader aims for when reconstructing a
 # ragged array. Only a performance knob -- it trades per-task overhead against
@@ -958,6 +958,33 @@ class HierarchicalWriter:
         group[key].attrs["_ragged_encoding"] = "csr"
         group[key].attrs["_ragged_nav_shape"] = list(nav_shape)
 
+    # Compute lazy ragged arrays before writing so they can use the CSR
+    # encoding. Set by backends that cannot write the generic encoding.
+    _compute_lazy_ragged = False
+
+    @classmethod
+    def _create_dataset(cls, group, key, data=None, **kwds):
+        """Create ``key`` in ``group``; overridden like ``_require_dataset``."""
+        return group.create_dataset(key, data=data, **kwds)
+
+    @staticmethod
+    def _prepare_attr(value):
+        """Convert an attribute value to what the backend can store."""
+        return value
+
+    @classmethod
+    def _require_dataset(cls, group, key, **kwds):
+        """
+        Create ``key`` in ``group``, reusing an existing dataset when it
+        already matches.
+
+        Backends whose API differs from :py:meth:`h5py.Group.require_dataset`
+        override this -- zarr 3 renamed it to ``require_array`` and changed
+        how compressors are specified -- so that all version handling stays
+        inside the backend rather than leaking into this shared code.
+        """
+        return group.require_dataset(key, **kwds)
+
     @classmethod
     def overwrite_dataset(
         cls,
@@ -1012,8 +1039,15 @@ class HierarchicalWriter:
             data = data.astype(np.dtype("S"))
 
         if data.dtype != np.dtype("O"):
-            got_data = False
-            while not got_data:
+            # Retry exactly once: if the shape or dtype/etc of an existing
+            # dataset do not match, delete it and create a new one. A
+            # TypeError that survives the delete comes from the request
+            # itself, not from a conflicting dataset, and must propagate.
+            # This used to loop unbounded, relying on `del group[key]` raising
+            # KeyError to escape -- which zarr 3 does not do for a missing
+            # key, so the loop would spin forever there instead of reporting
+            # the error.
+            for last_attempt in (False, True):
                 try:
                     these_kwds = kwds.copy()
                     these_kwds.update(
@@ -1027,22 +1061,28 @@ class HierarchicalWriter:
 
                     # If chunks is True, the `chunks` attribute of `dset` below
                     # contains the chunk shape guessed by h5py
-                    dset = group.require_dataset(key, **these_kwds)
-                    got_data = True
+                    dset = cls._require_dataset(group, key, **these_kwds)
+                    break
                 except TypeError:
-                    # if the shape or dtype/etc do not match,
-                    # we delete the old one and create new in the next loop run
-                    del group[key]
+                    if last_attempt:
+                        raise
+                    if key in group:
+                        del group[key]
 
         _logger.info(f"Chunks used for saving: {chunks}")
         if data.dtype == np.dtype("O"):
+            if is_dask_array(data) and cls._compute_lazy_ragged:
+                # Backends that cannot write the generic per-cell encoding
+                # (zspy under zarr 3) compute lazy ragged arrays so that they
+                # can take the CSR path below.
+                data = data.compute()
             if not is_dask_array(data):
                 # Numeric ragged arrays with a uniform trailing shape (e.g.
                 # one (N_i, 2) array of vectors per navigation position) get a
-                # dense CSR (values + offsets) encoding instead -- see
-                # ZARR_V3_PLAN.md "Phase 3b". Lazy (dask-backed) ragged
-                # arrays keep using the generic per-cell encoding below; CSR
-                # write support for lazy input is a documented follow-up.
+                # dense CSR (values + offsets) encoding instead. Lazy
+                # (dask-backed) ragged arrays keep using the generic per-cell
+                # encoding below unless the backend sets
+                # ``_compute_lazy_ragged``.
                 cells, trailing_shape, common_dtype = csr_cells(data)
                 if cells is not None:
                     cls._write_ragged_csr(
@@ -1163,8 +1203,9 @@ class HierarchicalWriter:
         if signal["models"]:
             model_group = self.file.require_group("Analysis/models")
             self.dict2group(signal["models"], model_group, **kwds)
-            for model in model_group.values():
-                model.attrs["_signal"] = group.name
+            # Groups of zarr 3 have no ``values()``; index by key instead.
+            for model_key in model_group.keys():
+                model_group[model_key].attrs["_signal"] = group.name
 
     def dict2group(self, dictionary, group, **kwds):
         "Recursive writer of dicts and signals"
@@ -1204,7 +1245,7 @@ class HierarchicalWriter:
 
             else:
                 try:
-                    group.attrs[key] = value
+                    group.attrs[key] = self._prepare_attr(value)
                 except Exception:
                     _logger.exception(
                         "The writer could not write the following "
@@ -1232,11 +1273,11 @@ class HierarchicalWriter:
         elif np.issubdtype(tmp.dtype, np.dtype("U")):
             if _type + key in group:
                 del group[_type + key]
-            group.create_dataset(
-                _type + key, shape=tmp.shape, **self._unicode_kwds, **kwds
+            self._create_dataset(
+                group, _type + key, shape=tmp.shape, **self._unicode_kwds, **kwds
             )
             group[_type + key][:] = tmp[:]
         else:
             if _type + key in group:
                 del group[_type + key]
-            group.create_dataset(_type + key, data=tmp, **kwds)
+            self._create_dataset(group, _type + key, data=tmp, **kwds)

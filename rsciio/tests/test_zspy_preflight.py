@@ -33,6 +33,11 @@ file_reader = _zspy_api.file_reader
 _UnsafeCodecError = _zspy_api._UnsafeCodecError
 _validate_zspy_codecs = _zspy_api._validate_zspy_codecs
 
+ZARR_V3 = _zspy_api.ZARR_V3
+n5_only = pytest.mark.skipif(
+    not hasattr(zarr, "N5Store"), reason="N5 stores were removed in zarr 3"
+)
+
 DATA = Path(__file__).parent / "data" / "zspy"
 ARRAY = "Experiments/security/data"
 
@@ -72,25 +77,49 @@ def _n5_zszy(root, compression, payload=None, normalize_keys=False):
     return root
 
 
+def _add_array(store, path):
+    if ZARR_V3:
+        group = zarr.open_group(store=store, mode="a", zarr_format=2)
+        group.create_array(path, shape=(4,), chunks=(4,), dtype="f8")[:] = np.arange(
+            4.0
+        )
+    else:
+        group = zarr.open_group(store=store, mode="a")
+        group.create_dataset(
+            path, shape=(4,), chunks=(4,), dtype="f8", data=np.arange(4.0)
+        )
+
+
 def _zarr_zszy(root):
-    store = zarr.DirectoryStore(str(root))
-    group = zarr.open_group(store=store, mode="w")
-    group.create_dataset(
-        "Experiments/a/data",
-        shape=(4,),
-        chunks=(4,),
-        dtype="f8",
-        data=np.arange(4.0),
-    )
+    """Write a zarr format 2 file with one array, with either zarr."""
+    if ZARR_V3:
+        store = zarr.storage.LocalStore(str(root))
+    else:
+        store = zarr.DirectoryStore(str(root))
+    _add_array(store, "Experiments/a/data")
     return store
 
 
+def _get(store, key):
+    if ZARR_V3:
+        return (Path(store.root) / key).read_bytes()
+    return store[key]
+
+
+def _put(store, key, value):
+    if ZARR_V3:
+        (Path(store.root) / key).write_bytes(value)
+    else:
+        store[key] = value
+
+
 def _set_zarray(store, key, **changes):
-    metadata = json.loads(store[key])
+    metadata = json.loads(_get(store, key))
     metadata.update(changes)
-    store[key] = json.dumps(metadata).encode()
+    _put(store, key, json.dumps(metadata).encode())
 
 
+@n5_only
 @pytest.mark.parametrize(
     "compression",
     [
@@ -106,6 +135,7 @@ def test_n5_pickle_codec_rejected(tmp_path, compression):
         _validate_zspy_codecs(zarr.N5Store(str(root)))
 
 
+@n5_only
 def test_n5_pickle_codec_never_reaches_a_decoder(tmp_path, monkeypatch):
     monkeypatch.setattr(numcodecs.pickles, "ALLOW_UNSAFE_PICKLE_DECODE", True)
     marker = tmp_path / "PWNED"
@@ -121,6 +151,7 @@ def test_n5_pickle_codec_never_reaches_a_decoder(tmp_path, monkeypatch):
     assert not marker.exists()
 
 
+@n5_only
 @pytest.mark.parametrize(
     "compression",
     [
@@ -138,6 +169,7 @@ def test_safe_n5_compressions_pass_the_preflight(tmp_path, compression):
     _validate_zspy_codecs(zarr.N5Store(str(root)))
 
 
+@n5_only
 def test_n5_group_attributes_are_not_codecs(tmp_path):
     root = _n5_zszy(tmp_path / "s.zspy", {"type": "raw"})
 
@@ -150,6 +182,7 @@ def test_n5_group_attributes_are_not_codecs(tmp_path):
     _validate_zspy_codecs(zarr.N5Store(str(root)))
 
 
+@n5_only
 def test_n5_group_with_numeric_child_array_attributes_are_metadata(tmp_path):
     root = tmp_path / "s.zspy"
     store = zarr.N5Store(str(root))
@@ -173,6 +206,7 @@ def test_n5_group_with_numeric_child_array_attributes_are_metadata(tmp_path):
     _validate_zspy_codecs(zarr.N5Store(str(root)))
 
 
+@n5_only
 def test_selected_subtree_uses_store_key_normalization(tmp_path):
     # A normalizing store lowercases every key on disk, so Zarr resolves a
     # cased path against lowercased keys: the selection must use the same
@@ -187,6 +221,7 @@ def test_selected_subtree_uses_store_key_normalization(tmp_path):
         _validate_zspy_codecs(store, path="EXPERIMENTS/SECURITY/DATA")
 
 
+@n5_only
 def test_selected_subtree_reaches_the_on_disk_casing(tmp_path):
     # Keys keep the casing they were written with; a normalizing store
     # lowercases only its lookups. On a case-insensitive filesystem Zarr
@@ -233,7 +268,7 @@ def test_zarr_pickle_filter_rejected(tmp_path):
 
 def test_malformed_metadata_names_the_array(tmp_path):
     store = _zarr_zszy(tmp_path / "s.zspy")
-    store["Experiments/a/data/.zarray"] = b"{not json"
+    _put(store, "Experiments/a/data/.zarray", b"{not json")
 
     with pytest.raises(ValueError, match="Experiments/a/data.*could not read"):
         file_reader(str(tmp_path / "s.zspy"))
@@ -241,14 +276,7 @@ def test_malformed_metadata_names_the_array(tmp_path):
 
 def test_selected_subtree_ignores_arrays_outside_it(tmp_path):
     store = _zarr_zszy(tmp_path / "s.zspy")
-    group = zarr.open_group(store=store, mode="r+")
-    group.create_dataset(
-        "Experiments/b/data",
-        shape=(4,),
-        chunks=(4,),
-        dtype="f8",
-        data=np.arange(4.0),
-    )
+    _add_array(store, "Experiments/b/data")
     _set_zarray(store, "Experiments/a/data/.zarray", compressor={"id": "pickle"})
 
     _validate_zspy_codecs(store, path="Experiments/b")
@@ -280,6 +308,7 @@ def test_owned_zipstore_is_closed_when_the_file_is_rejected(tmp_path, monkeypatc
     assert len(closed) == 1
 
 
+@n5_only
 @pytest.mark.parametrize("store_name", ["N5Store", "N5FSStore"])
 def test_physical_zarray_inside_an_n5_store_fails_closed(tmp_path, store_name):
     root = tmp_path / "n5-physical"
@@ -311,6 +340,7 @@ def test_physical_zarray_inside_an_n5_store_fails_closed(tmp_path, store_name):
         _validate_zspy_codecs(getattr(zarr, store_name)(str(root)))
 
 
+@n5_only
 @pytest.mark.parametrize(
     "patch, message",
     [

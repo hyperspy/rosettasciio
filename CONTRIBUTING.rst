@@ -60,6 +60,22 @@ Please refer to the
 `HyperSpy developer guide <http://hyperspy.org/hyperspy-doc/current/dev_guide/intro.html>`_
 in order to get started and for detailed contributing guidelines.
 
+AI-assisted contributions
+-------------------------
+
+RosettaSciIO follows the `HyperSpy AI policy
+<https://github.com/hyperspy/.github/blob/main/AI-POLICY.md>`_ shared by all
+HyperSpy repositories. In short: non-trivial AI-assisted changes require an
+accepted proposal in `hyperspy/hyperspy-proposals
+<https://github.com/hyperspy/hyperspy-proposals>`_ before the implementation
+pull request is reviewed; every AI-assisted commit carries the
+``Assisted-by: <tool>:<model>`` trailer (disclosure is the contributor's
+responsibility) and never an AI ``Co-authored-by:`` trailer (a pre-commit hook
+and the ``compliance`` CI checks reject those). See the `Coding with AI
+assistants
+<https://hyperspy.org/hyperspy-doc/current/dev_guide/coding_with_ai.html>`_
+section of the HyperSpy developer guide for the full guidance.
+
 Lint
 ----
 
@@ -118,11 +134,13 @@ other member of the development team before being merged.
 
 Pre-commit Hooks
 ----------------
-Three pre-commit hooks are set up:
+The pre-commit hooks cover:
 
 * Linting: run ``ruff``
 * Check spelling using ``codespell``
 * Update test data registry (Unix only)
+* Block AI ``Co-authored-by:`` trailers at the commit-msg stage
+* Keep the pinned HyperSpy AI policy block in ``AGENTS.md`` synchronized
 
 These can be run locally by using `pre-commit <https://pre-commit.com>`__.
 Alternatively, the comment ``pre-commit.ci autofix`` can be added to a PR to fix the formatting
@@ -188,6 +206,10 @@ for which a corresponding ``spamandeggs.rst`` file should be created in the dire
 ``doc/user_guide/supported_formats/`` and the format added to the lists in
 ``doc/user_guide/supported_formats/index.rst`` and ``doc/user_guide/supported_formats/supported_formats.rst``.
 
+**Security**: if the plugin allocates or decompresses file-declared content (array
+sizes, element counts, event counts, compressed archive members), add the format to
+the resource-exhaustion list in ``doc/user_guide/security.rst``.
+
 A few standard *docstring* components are provided by ``rsciio._docstrings.py`` and should
 be used (see existing plugins).
 
@@ -204,7 +226,7 @@ The *docstrings* are automatically added in the *user guide* using the following
 The *docstrings* follow `Numpy docstring style <https://numpydoc.readthedocs.io>`_. The
 links to RosettaSciIO API and other Sphinx documented API are checked when building the documentation
 and broken links will raise warnings. In order to identify potentially broken links during pull
-request review, the `Documentation <https://github.com/hyperspy/rosettasciio/actions/workflows/Documentation.yml>`_
+request review, the `Documentation <https://github.com/hyperspy/rosettasciio/actions/workflows/docs.yml>`_
 GitHub CI workflow is set to fail when the doc build raises warnings.
 
 .. Note ::

@@ -126,6 +126,55 @@ class TestZspy:
         d = f["Experiments/__unnamed__/data"]
         assert d.compressor == comp
 
+    def test_ragged_vectors_use_csr_encoding(self, tmp_path):
+        # A numeric ragged array with a uniform trailing shape (e.g. one
+        # (N_i, 2) array of vectors per position) must be written with the
+        # dense CSR (values + offsets) encoding, not the generic per-cell
+        # object-dtype encoding (see `flatten_to_csr`).
+        filename = tmp_path / "testfile.zspy"
+        rng = np.random.default_rng(0)
+        data = np.empty((4, 3), dtype=object)
+        for ind in np.ndindex(data.shape):
+            data[ind] = rng.random((rng.integers(0, 5), 2)).astype(np.float32)
+
+        hs.signals.BaseSignal(data, ragged=True).save(filename)
+
+        f = zarr.open(filename.__str__(), mode="r")
+        d = f["Experiments/__unnamed__/data"]
+        assert d.dtype != object
+        assert d.attrs["_ragged_encoding"] == "csr"
+        assert d.attrs["_ragged_nav_shape"] == [4, 3]
+        assert "_ragged_offsets_data" in f["Experiments/__unnamed__"]
+        assert "_ragged_shapes_data" not in f["Experiments/__unnamed__"]
+
+    @zarr_v2_only
+    @pytest.mark.parametrize("heterogeneous", ["shape", "dtype"])
+    def test_ragged_heterogeneous_uses_generic_encoding(self, tmp_path, heterogeneous):
+        # Ragged data that doesn't fit the CSR encoding's "uniform trailing
+        # shape, single dtype" requirement must fall back to the generic
+        # object-dtype/shapes-sidecar mechanism. Mixed dtypes matter in
+        # particular: CSR concatenates all cells into one buffer, which would
+        # silently coerce them to a common dtype if the predicate accepted it.
+        filename = tmp_path / "testfile.zspy"
+        rng = np.random.default_rng(0)
+        data = np.empty((5,), dtype=object)
+        for index in np.ndindex(data.shape):
+            i = index[0]
+            if heterogeneous == "shape":
+                data[index] = rng.random((i + 1, 2 + (i % 2)))
+            else:
+                dtype = np.int32 if i % 2 else np.float64
+                data[index] = rng.random((i + 1, 2)).astype(dtype)
+
+        hs.signals.BaseSignal(data, ragged=True).save(filename)
+
+        f = zarr.open(filename.__str__(), mode="r")
+        d = f["Experiments/__unnamed__/data"]
+        assert d.dtype == object
+        assert "_ragged_encoding" not in d.attrs
+        assert "_ragged_shapes_data" in f["Experiments/__unnamed__"]
+        assert "_ragged_offsets_data" not in f["Experiments/__unnamed__"]
+
     @pytest.mark.parametrize("compressor", (None, "default", "blosc"))
     def test_compression(self, compressor, tmp_path):
         if compressor == "blosc":
@@ -199,14 +248,6 @@ def test_read_zspy_saved_with_zarr_v2_ragged_markers():
     """
     fname = dname / "signal2d_20x10x10-ragged_markers.zspy"
 
-    if ZARR_V3:
-        # zarr 3 can't resolve the v2 object-codec metadata this file's ragged
-        # markers were written with. Check the failure is the actionable one
-        # rather than zarr's raw internal error.
-        with pytest.raises(ValueError, match="written with zarr 2 object codecs"):
-            hs.load(fname)
-        return
-
     s = hs.load(fname)
     assert s.data.shape == (20, 10, 10)
     m = s.metadata.Markers.Points
@@ -246,11 +287,6 @@ def test_read_zspy_saved_with_zarr_v2_ragged_markers_unicode():
     s.save("signal2d_20x10x10-ragged_markers_unicode.zspy", store_type="zip")
     """
     fname = dname / "signal2d_20x10x10-ragged_markers_unicode.zspy"
-
-    if ZARR_V3:
-        with pytest.raises(ValueError, match="written with zarr 2 object codecs"):
-            hs.load(fname)
-        return
 
     s = hs.load(fname)
     assert s.data.shape == (5, 10, 10)
@@ -336,14 +372,152 @@ def test_save_store_error_store_passed(tmp_path):
         s.save(filename=store, store_type="zip")
 
 
-@zarr_v3_only
-def test_save_ragged_zarr3_raises(tmp_path):
-    # Ragged arrays need zarr 2's object codecs, which zarr 3 has no
-    # equivalent for. Until that is ported, the failure must say so rather
-    # than surfacing an AttributeError from deep inside the writer.
-    data = np.empty((3,), dtype=object)
-    for i in range(3):
-        data[i] = np.arange(i + 2, dtype=float)
+class TestConsolidateMetadata:
+    """Tests for consolidated metadata in ZSPY files."""
 
-    with pytest.raises(NotImplementedError, match="not supported with zarr 3"):
+    @pytest.fixture
+    def signal(self):
+        data = np.ones((10, 10, 10, 10))
+        s = hs.signals.Signal1D(data)
+        s.metadata.General.title = "test consolidate metadata"
+        return s
+
+    def test_consolidate_default_creates_zmetadata(self, signal, tmp_path):
+        """consolidate=True (default) creates .zmetadata in the store."""
+        filename = tmp_path / "test_consolidate_default.zspy"
+        signal.save(filename, store_type="zip")
+        # zarr.open() auto-detects consolidated metadata
+        # but we verify .zmetadata exists in the store
+        assert ".zmetadata" in zipfile.ZipFile(filename).namelist()
+
+    def test_consolidate_false_no_zmetadata(self, signal, tmp_path):
+        """consolidate=False does NOT create .zmetadata."""
+        filename = tmp_path / "test_consolidate_false.zspy"
+        signal.save(filename, store_type="zip", consolidate=False)
+        assert ".zmetadata" not in zipfile.ZipFile(filename).namelist()
+
+    def test_consolidate_explicit_true(self, signal, tmp_path):
+        """consolidate=True explicitly creates .zmetadata."""
+        filename = tmp_path / "test_consolidate_explicit.zspy"
+        signal.save(filename, store_type="zip", consolidate=True)
+        assert ".zmetadata" in zipfile.ZipFile(filename).namelist()
+
+    def test_consolidate_round_trip_data_integrity(self, signal, tmp_path):
+        """Data and metadata survive round-trip with consolidate=True."""
+        filename = tmp_path / "test_consolidate_rt.zspy"
+        signal.save(filename, store_type="zip")
+
+        s2 = hs.load(filename)
+        np.testing.assert_array_equal(s2.data, signal.data)
+        assert s2.metadata.General.title == "test consolidate metadata"
+
+    def test_consolidate_round_trip_no_consolidate(self, signal, tmp_path):
+        """Data and metadata survive round-trip with consolidate=False."""
+        filename = tmp_path / "test_consolidate_no_rt.zspy"
+        signal.save(filename, store_type="zip", consolidate=False)
+
+        s2 = hs.load(filename)
+        np.testing.assert_array_equal(s2.data, signal.data)
+        assert s2.metadata.General.title == "test consolidate metadata"
+
+    def test_consolidate_with_complex_metadata(self, tmp_path):
+        """Consolidated metadata works with nested metadata objects."""
+        data = np.arange(12 * 25 * 48, dtype=float).reshape(12, 25, 48)
+        s = hs.signals.Signal1D(data)
+        s.axes_manager[0].name = "x"
+        s.axes_manager[1].name = "y"
+        s.axes_manager[2].name = "energy"
+        s.axes_manager[2].units = "eV"
+        s.metadata.General.title = "nested metadata test"
+        s.metadata.Signal.quantity = "intensity"
+
+        filename = tmp_path / "test_consolidate_complex.zspy"
+        s.save(filename, store_type="zip")
+
+        # Verify .zmetadata exists
+        assert ".zmetadata" in zipfile.ZipFile(filename).namelist()
+
+        # Round-trip
+        s2 = hs.load(filename)
+        np.testing.assert_allclose(s2.data, s.data)
+        assert s2.metadata.General.title == "nested metadata test"
+        assert s2.metadata.Signal.quantity == "intensity"
+        assert s2.axes_manager["x"].name == "x"
+        assert s2.axes_manager["energy"].units == "eV"
+
+    def test_consolidate_preserves_metadata_across_formats(self, signal, tmp_path):
+        """consolidate=True does not change data when saving with different settings."""
+        # Save normally with consolidate=True
+        f1 = tmp_path / "test_consolidate_cmp_a.zspy"
+        signal.save(f1, store_type="zip", consolidate=True)
+        s1 = hs.load(f1)
+
+        # Save with consolidate=False
+        f2 = tmp_path / "test_consolidate_cmp_b.zspy"
+        signal.save(f2, store_type="zip", consolidate=False)
+        s2 = hs.load(f2)
+
+        # Data should be identical regardless of consolidate setting
+        np.testing.assert_array_equal(s1.data, s2.data)
+        assert s1.metadata.General.title == s2.metadata.General.title
+
+
+@zarr_v3_only
+@pytest.mark.parametrize("lazy", [False, True])
+def test_save_ragged_numeric_zarr3(tmp_path, lazy):
+    # Numeric ragged arrays sharing a trailing shape use the CSR encoding,
+    # which needs no object codec, so zarr 3 can write them, lazily too.
+    data = np.empty((2, 3), dtype=object)
+    for i in np.ndindex(data.shape):
+        data[i] = np.arange((i[0] + 1) * (i[1] + 2) * 2, dtype=float).reshape(-1, 2)
+    s = hs.signals.BaseSignal(data, ragged=True)
+    if lazy:
+        s = s.as_lazy()
+    s.save(tmp_path / "ragged.zspy")
+    s2 = hs.load(tmp_path / "ragged.zspy")
+    for i in np.ndindex(data.shape):
+        np.testing.assert_array_equal(s2.data[i], data[i])
+
+
+@zarr_v3_only
+def test_save_ragged_strings_zarr3_raises(tmp_path):
+    # Ragged strings still need zarr 2's MsgPack codec. The failure must say
+    # so rather than surfacing an error from deep inside zarr.
+    data = np.empty((2,), dtype=object)
+    data[0] = np.array(["a", "bb"])
+    data[1] = np.array(["c"])
+    with pytest.raises(
+        NotImplementedError, match="cannot be saved to zspy with zarr 3"
+    ):
         hs.signals.BaseSignal(data, ragged=True).save(tmp_path / "ragged.zspy")
+
+
+LEGACY_RAGGED = Path(__file__).parent / "data" / "zspy" / "legacy_ragged_zarr2.zspy"
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_read_legacy_ragged_zarr2_file(lazy):
+    # Written by rsciio 0.16 under zarr 2 (VLenArray/MsgPack object codecs).
+    # zarr 3 cannot open these arrays, so they are decoded by rsciio itself.
+    s = hs.load(LEGACY_RAGGED, lazy=lazy)
+    if lazy:
+        s.compute()
+    assert s.data.shape == (2, 3)
+    for i in np.ndindex(2, 3):
+        expected = np.arange((i[0] * 3 + i[1] + 1) * 2, dtype=float).reshape(-1, 2)
+        np.testing.assert_array_equal(s.data[i], expected)
+
+
+def test_consolidated_metadata_pickle_rejected(tmp_path):
+    # zarr 3 opens arrays from .zmetadata by default, so a Pickle codec that
+    # only appears there must be rejected as well as one in .zarray.
+    import json
+
+    filename = tmp_path / "poisoned.zspy"
+    hs.signals.Signal1D(np.arange(10.0)).save(filename)
+    zmeta = json.loads((filename / ".zmetadata").read_text())
+    key = next(k for k in zmeta["metadata"] if k.endswith("data/.zarray"))
+    zmeta["metadata"][key]["compressor"] = {"id": "pickle", "protocol": 5}
+    (filename / ".zmetadata").write_text(json.dumps(zmeta))
+    with pytest.raises(ValueError, match="Unsafe ZSPY codec 'pickle'"):
+        hs.load(filename)

@@ -21,45 +21,45 @@ jobs:
       matrix:
         os: [ubuntu, windows, macos]
         os_version: [latest]
-        PYTHON_VERSION: ['3.11', '3.12', '3.13']
+        PYTHON_VERSION: ['3.12', '3.13', '3.14']
         HYPERSPY_VERSION: ['release']
         LABEL: ['']
+        exclude:
+          # no wheel available for macOS with Python 3.14 because numcodecs requirement is pinned
+          # due to zarr>=2,<3
+          - os: macos
+            PYTHON_VERSION: '3.14'
         include:
-          # test oldest supported version of main dependencies on python 3.8
+          # test oldest supported version of main dependencies on python 3.11
           - os: ubuntu
             os_version: latest
-            PYTHON_VERSION: '3.10'
+            PYTHON_VERSION: '3.11'
             # Set pillow and scikit-image version to be compatible with imageio and scipy
             # align matplotlib and dask dependency with hyperspy
-            DEPENDENCIES: matplotlib==3.6 numpy==1.22.0 tifffile==2022.7.28 dask[array]==2022.9.2 distributed==2022.9.2 numba==0.56 imageio==2.16 pillow==9.0.1 scikit-image==0.20.0 python-box==6.0.0 h5py==3.7
+            DEPENDENCIES: matplotlib==3.6 numpy==1.25.0 tifffile==2022.8.12 dask[array]==2024.12.0 distributed==2024.12.0 numba==0.58.0 imageio==2.27 'pillow>=13.0.0' scikit-image==0.21.0 python-box==6.0.0 h5py==3.8.0
             LABEL: '-oldest'
             HYPERSPY_VERSION: 'release'
           - os: ubuntu
             os_version: latest
-            PYTHON_VERSION: '3.10'
+            PYTHON_VERSION: '3.11'
             LABEL: '-hyperspy'
             HYPERSPY_VERSION: 'release'
           # test minimum requirement
           - os: ubuntu
             os_version: latest
-            PYTHON_VERSION: '3.14'
+            PYTHON_VERSION: '3.15.0-rc.2'
             LABEL: '-minimum'
             HYPERSPY_VERSION: ''
           - os: ubuntu
             os_version: latest
-            PYTHON_VERSION: '3.13'
+            PYTHON_VERSION: '3.14'
             LABEL: '-hyperspy-minimum'
             HYPERSPY_VERSION: 'release'
           - os: ubuntu
             os_version: latest
-            PYTHON_VERSION: '3.13'
+            PYTHON_VERSION: '3.14'
             LABEL: '-hyperspy_dev'
             HYPERSPY_VERSION: 'dev'
-          - os: ubuntu
-            os_version: latest
-            PYTHON_VERSION: '3.13'
-            LABEL: '-hyperspy'
-            HYPERSPY_VERSION: 'release'
           - os: macos
             os_version: '15-intel'
             PYTHON_VERSION: '3.13'
@@ -68,11 +68,11 @@ jobs:
           - os: ubuntu
             os_version: latest
             PYTHON_VERSION: '3.13'
-            LABEL: '-zarr3'
+            LABEL: '-zarr2'
             HYPERSPY_VERSION: 'release'
           - os: ubuntu
             os_version: latest
-            PYTHON_VERSION: '3.13t'
+            PYTHON_VERSION: '3.14t'
             LABEL: '-hyperspy-minimum'
             HYPERSPY_VERSION: 'dev'
 
@@ -93,7 +93,7 @@ jobs:
           git remote add upstream https://github.com/hyperspy/${{ env.REPOSITORY_NAME }}.git
           git fetch upstream --tags
 
-      - uses: actions/setup-python@v6.2.0
+      - uses: actions/setup-python@v7.1.0
         name: Install Python
         with:
           python-version: ${{ matrix.PYTHON_VERSION }}
@@ -121,6 +121,15 @@ jobs:
           else
             PIP_SELECTOR="[all, tests]"
           fi
+          if [[ "${{ matrix.PYTHON_VERSION }}" == 3.14* ]]; then
+            # The zspy extra requires zarr<3, which forces numcodecs<0.16,
+            # for which no wheels are available for Python 3.14: pip builds
+            # the sdist and the vendored c-blosc fails to compile with the
+            # C23 compiler default of recent GCC (Ubuntu 26.04 runners).
+            # Skip the zspy extra until the zarr<3 requirement is dropped
+            # (tracked in #539), by installing all the other extras.
+            PIP_SELECTOR="[app5, arina, blockfile, eds-stream, hdf5, image, mrcz, scalebar_export, speed, tiff, usid, tests]"
+          fi
           echo "PIP_SELECTOR=${PIP_SELECTOR}" >> $GITHUB_ENV
 
       - name: Display version
@@ -136,41 +145,35 @@ jobs:
           echo "PYTHON_GIL=0" >> "$GITHUB_ENV"
 
       - name: Display GIL information
-        if: ${{ contains(matrix.PYTHON_VERSION, '3.13') }}
+        if: ${{ endsWith(matrix.PYTHON_VERSION, 't') }}
         run: |
           # show if free-threaded build
           python -VV
           # show if GIL is enable
           python -c "import sys; print('GIL enabled:', sys._is_gil_enabled())"
 
-      - name: Install hyperspy (3.13t)
-        if: ${{ matrix.PYTHON_VERSION == '3.13t'}}
+      - name: Install hyperspy (free-threaded)
+        if: ${{ endsWith(matrix.PYTHON_VERSION, 't') }}
         run: |
           # no freethreaded build available for h5py
           # install other dependencies manually 
           pip install cloudpickle dask[array] importlib-metadata jinja2 matplotlib natsort numpy packaging pint prettytable pyyaml scikit-image scipy sympy tqdm pooch requests
           pip install traits
-          # with recent version of python3.13t, there are issue with installing from a git repository or source
+          # with recent versions of free-threaded python, there are issues with
+          # installing from a git repository or source
           # for now, install from pypi, as this is working...
           pip install hyperspy --no-deps
 
       - name: Install hyperspy and exspy (release)
-        if: ${{ matrix.HYPERSPY_VERSION == 'release' && matrix.PYTHON_VERSION != '3.13t'}}
+        if: ${{ matrix.HYPERSPY_VERSION == 'release' && ! endsWith(matrix.PYTHON_VERSION, 't') }}
         run: |
           pip install hyperspy exspy
 
       - name: Install hyperspy and exspy (dev)
-        if: ${{ matrix.HYPERSPY_VERSION == 'dev' && matrix.PYTHON_VERSION != '3.13t' }}
+        if: ${{ matrix.HYPERSPY_VERSION == 'dev' && ! endsWith(matrix.PYTHON_VERSION, 't') }}
         run: |
           pip install git+https://github.com/hyperspy/hyperspy.git
           pip install git+https://github.com/hyperspy/exspy.git
-
-      - name: Install python-mrcz dev
-        # for numpy 2.0 support for python >= 3.9
-        # https://github.com/em-MRCZ/python-mrcz/pull/15
-        if: ${{ ! contains(matrix.LABEL, 'oldest') && ! contains(matrix.LABEL, 'minimum') }}
-        run: |
-          pip install git+https://github.com/ericpre/python-mrcz.git@numpy2.0_and_deprecation_fixes
 
       - name: Install
         shell: bash
@@ -183,12 +186,13 @@ jobs:
         run: |
           pip uninstall -y pyUSID
 
-      - name: Install zarr 3
-        # zarr 2 and 3 can't be installed side by side, so zarr 3 gets its own
-        # matrix leg rather than a parametrised fixture
-        if: contains(matrix.LABEL, 'zarr3')
+      - name: Install zarr 2
+        # The zspy extra allows zarr 2 and 3, so every other job resolves to
+        # zarr 3. zarr 2 and 3 can't be installed side by side, so zarr 2 gets
+        # its own matrix leg to keep the zarr 2 code paths tested.
+        if: contains(matrix.LABEL, 'zarr2')
         run: |
-          pip install --upgrade "zarr>=3,<4" "numcodecs>=0.15"
+          pip install "zarr>=2.18,<3"
 
       - name: Install oldest supported version
         if: contains(matrix.LABEL, 'oldest')

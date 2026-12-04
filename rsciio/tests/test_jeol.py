@@ -16,12 +16,17 @@
 # You should have received a copy of the GNU General Public License
 # along with RosettaSciIO. If not, see <https://www.gnu.org/licenses/#GPL>.
 
+import builtins
 import gc
+import os
+import shutil
 import zipfile
 from pathlib import Path
 
 import numpy as np
 import pytest
+
+from rsciio.jeol import file_reader
 
 hs = pytest.importorskip("hyperspy.api", reason="hyperspy not installed")
 
@@ -76,6 +81,115 @@ TEST_FILES2 = [
     "Dummy-Data_0000023.pts",
     "Dummy-Data_0000024.APB",
 ]
+
+_ASW_REFERENCE = b".\\Sample\\00_View000\\View000_0000000.img"
+
+
+def _build_asw_fixture(tmp_path, reference, name="rawdata.ASW"):
+    root = tmp_path / "asw"
+    root.mkdir()
+    asw_path = root / name
+    shutil.copy(TESTS_FILE_PATH / "rawdata.ASW", asw_path)
+    shutil.copytree(TESTS_FILE_PATH / "Sample", root / "Sample")
+    data = asw_path.read_bytes()
+    assert data.count(_ASW_REFERENCE) == 1
+    assert len(reference) == len(_ASW_REFERENCE)
+    asw_path.write_bytes(data.replace(_ASW_REFERENCE, reference))
+    return asw_path
+
+
+def _track_opened(monkeypatch):
+    opened = []
+    real_open = builtins.open
+
+    def tracking_open(file, *args, **kwargs):
+        try:
+            opened.append(os.path.realpath(os.fspath(file)))
+        except (TypeError, ValueError):
+            # Not every opened file is path-like (for example a file
+            # descriptor): there is no path to track for those.
+            pass
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    return opened
+
+
+def test_reject_asw_reference_outside_project_directory(tmp_path, monkeypatch):
+    asw_path = _build_asw_fixture(
+        tmp_path, b".\\" * 5 + b"..\\outside\\secret-image11.img"
+    )
+    outside = tmp_path / "outside" / "secret-image11.img"
+    outside.parent.mkdir()
+    shutil.copy(
+        TESTS_FILE_PATH / "Sample" / "00_View000" / "View000_0000000.img",
+        outside,
+    )
+    opened = _track_opened(monkeypatch)
+
+    with pytest.raises(ValueError, match="outside the ASW directory"):
+        file_reader(str(asw_path))
+
+    assert os.path.realpath(outside) not in opened
+
+
+def test_reject_recursive_asw_reference(tmp_path, monkeypatch):
+    asw_path = _build_asw_fixture(
+        tmp_path,
+        b".\\" * 12 + b"rawdataABCD.ASW",
+        name="rawdataABCD.ASW",
+    )
+    opened = _track_opened(monkeypatch)
+
+    with pytest.raises(ValueError, match="recursive JEOL ASW reference") as excinfo:
+        file_reader(str(asw_path))
+
+    real_asw_path = os.path.realpath(asw_path)
+    assert real_asw_path in str(excinfo.value)
+    assert opened.count(real_asw_path) == 1
+
+
+def test_allow_repeated_child_asw_reference(tmp_path, monkeypatch):
+    # Several views may reference the same child ASW: the recursion guard
+    # tracks only the chain of reads in progress, so a repeated child is
+    # not a recursive reference.
+    import rsciio.jeol._api as _jeol_api
+
+    root = tmp_path / "asw"
+    root.mkdir()
+    asw_path = root / "rawdata.ASW"
+    shutil.copy(TESTS_FILE_PATH / "rawdata.ASW", asw_path)
+    shutil.copytree(TESTS_FILE_PATH / "Sample", root / "Sample")
+    child_path = root / "child.ASW"
+    shutil.copy(TESTS_FILE_PATH / "rawdata.ASW", child_path)
+
+    real_parsejeol = _jeol_api._parsejeol
+    opened = _track_opened(monkeypatch)
+
+    def parsejeol_with_repeated_child(fd):
+        tree = real_parsejeol(fd)
+        if os.path.realpath(os.fspath(fd.name)) == os.path.realpath(asw_path):
+            for sample in tree.get("SampleInfo", {}).values():
+                for view in sample.get("ViewInfo", {}).values():
+                    view["ViewData"] = {
+                        "0": {"Filename": "child.ASW"},
+                        "1": {"Filename": "child.ASW"},
+                    }
+        return tree
+
+    monkeypatch.setattr(_jeol_api, "_parsejeol", parsejeol_with_repeated_child)
+
+    # Warm the child read so its own opens do not count towards the
+    # repeated-reference assertion below.
+    child_images = file_reader(str(child_path))
+    assert os.path.realpath(child_path) in opened
+    opened.clear()
+
+    images = file_reader(str(asw_path))
+
+    real_child = os.path.realpath(child_path)
+    assert opened.count(real_child) == 2
+    assert len(images) == 2 * len(child_images)
 
 
 def test_load_project():

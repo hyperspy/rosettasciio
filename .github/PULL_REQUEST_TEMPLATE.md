@@ -18,6 +18,11 @@ A few sentences and/or a bulleted list to describe and motivate the change:
 - Change B.
 - etc.
 
+### AI-assisted contribution?
+- [ ] Human-only contribution or trivial change (no proposal needed)
+- [ ] AI-assisted, non-trivial - accepted proposal: <link to the PR in hyperspy/hyperspy-proposals>
+- [ ] If AI-assisted, `Assisted-by: <tool>:<model>` in every commit and no AI `Co-authored-by:` trailer
+
 ### Progress of the PR
 - [ ] Change implemented (can be split into several points),
 - [ ] update docstring (if appropriate),
@@ -30,6 +35,7 @@ A few sentences and/or a bulleted list to describe and motivate the change:
 ### Minimal example of the bug fix or the new feature
 ```python
 from rsciio.msa import file_reader
+
 file_reader("your_msa_file.msa")
 # Your new feature...
 ```

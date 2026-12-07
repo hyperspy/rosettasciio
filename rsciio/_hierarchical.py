@@ -219,7 +219,9 @@ def unflatten_from_csr(values, offsets, nav_shape, scalar_cells=False):
     for idx, i in enumerate(np.ndindex(nav_shape)):
         cell = cells[idx]
         if strings:
-            cell = cell.astype(str)
+            # Through object: numpy cannot cast StringDType to "U" without
+            # an explicit width.
+            cell = cell.astype(object).astype(str)
             if scalar_cells:
                 cell = cell[0]
         new_data[i] = cell

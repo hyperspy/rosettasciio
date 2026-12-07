@@ -85,6 +85,23 @@ class ZspyWriter(HierarchicalWriter):
         super().__init__(file, signal, expg, **kwargs)
         self.Dataset = zarr.Array
 
+    # Ragged strings are stored as CSR with a ``vlen-utf8`` values array: a
+    # codec zarr 2 and zarr 3 both read, unlike ``MsgPack``.
+    _csr_strings = True
+
+    @classmethod
+    def _write_csr_strings(cls, group, values, key, chunks, **kwds):
+        if key in group:
+            del group[key]
+        group.create_dataset(
+            key,
+            data=values,
+            dtype=object,
+            object_codec=numcodecs.VLenUTF8(),
+            chunks=chunks if chunks is not None else True,
+            **kwds,
+        )
+
     @staticmethod
     def _get_object_dset(group, data, key, chunks, dtype=None, **kwds):
         """Creates a Zarr Array object for saving ragged data

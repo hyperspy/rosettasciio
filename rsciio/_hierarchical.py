@@ -98,8 +98,14 @@ def unflatten_data(data, shape, is_hdf5=False):
 # instead of one independent object-dtype/vlen blob per cell. This sidesteps
 # per-cell codec overhead entirely and lets `values` be chunked/compressed
 # like any ordinary array. Falls back to `flatten_data`/`unflatten_data` above
-# for anything that doesn't fit (ragged strings, heterogeneous shapes, mixed
-# dtypes). See ZARR_V3_PLAN.md, "Phase 3b".
+# for anything that doesn't fit (heterogeneous shapes, mixed dtypes, and
+# ragged strings unless the backend opts in with ``_csr_strings``). See
+# ZARR_V3_PLAN.md, "Phase 3b".
+#
+# Ragged strings: a backend that sets ``_csr_strings`` (zspy) stores ``values``
+# as a variable-length UTF-8 string array instead, so the cells need no
+# object codec. Cells that are single strings rather than arrays of them are
+# stored one row each and flagged with ``_ragged_scalar_cells``.
 
 # Rough number of dask blocks the CSR reader aims for when reconstructing a
 # ragged array. Only a performance knob -- it trades per-task overhead against
@@ -107,13 +113,16 @@ def unflatten_data(data, shape, is_hdf5=False):
 _CSR_TARGET_BLOCKS = 16
 
 
-def csr_cells(x):
+def csr_cells(x, strings=False):
     """
     Check whether ragged array ``x`` (dtype=object, arbitrary nav shape) fits
     the CSR encoding, collecting its cells in the same pass.
 
     To fit, every cell must be a plain numeric array sharing the same trailing
-    shape, with only the leading dimension free to vary.
+    shape, with only the leading dimension free to vary. With ``strings``,
+    cells that are all unicode string arrays (of any width) also fit, as do
+    cells that are all single strings; the returned dtype then has kind
+    ``"U"``.
 
     Returns ``(cells, trailing_shape, dtype)`` -- the cells in flattened
     row-major (C) order, the shared trailing shape (empty for 1-D cells) and
@@ -142,9 +151,17 @@ def csr_cells(x):
         # paying a type check per cell on the overwhelmingly common path.
         cells = [c if type(c) is np.ndarray else np.asarray(c) for c in cells]
         signature = {(c.dtype, c.ndim, c.shape[1:]) for c in cells}
+    if len(signature) != 1 and strings:
+        # String cells differ in width ("<U1", "<U5"), which is not a
+        # difference CSR cares about: their values are stored by length.
+        signature = {
+            (np.dtype("U") if d.kind == "U" else d, n, t) for d, n, t in signature
+        }
     if len(signature) != 1:
         return None, None, None
     common_dtype, ndim, trailing_shape = signature.pop()
+    if strings and common_dtype.kind == "U":
+        return cells, trailing_shape, np.dtype("U")
     if ndim == 0 or common_dtype.hasobject or common_dtype.kind in "US":
         return None, None, None
     return cells, trailing_shape, common_dtype
@@ -157,12 +174,25 @@ def flatten_to_csr(cells, trailing_shape, dtype):
     axis 0, in flattened row-major (C) order; ``offsets`` is the
     ``(len(cells) + 1,)`` cumulative row-count index into ``values``, so cell
     ``i`` is ``values[offsets[i]:offsets[i + 1]]``.
+
+    String cells (``dtype.kind == "U"``) give an object ``values`` array of
+    Python strings, filled cell by cell: concatenating them would pad every
+    string to the longest one. A single-string (0-d) cell takes one row.
     """
     offsets = np.zeros(len(cells) + 1, dtype=np.int64)
     np.cumsum(
-        np.fromiter((c.shape[0] for c in cells), dtype=np.int64, count=len(cells)),
+        np.fromiter(
+            (c.shape[0] if c.ndim else 1 for c in cells),
+            dtype=np.int64,
+            count=len(cells),
+        ),
         out=offsets[1:],
     )
+    if dtype.kind == "U":
+        values = np.empty((int(offsets[-1]),) + trailing_shape, dtype=object)
+        for cell, start, stop in zip(cells, offsets[:-1], offsets[1:]):
+            values[start:stop] = cell.reshape((stop - start,) + trailing_shape)
+        return values, offsets
     if offsets[-1] == 0:
         values = np.empty((0,) + trailing_shape, dtype=dtype)
     else:
@@ -170,17 +200,27 @@ def flatten_to_csr(cells, trailing_shape, dtype):
     return values, offsets
 
 
-def unflatten_from_csr(values, offsets, nav_shape):
+def unflatten_from_csr(values, offsets, nav_shape, scalar_cells=False):
     """
     Reconstruct a ragged (dtype=object) array of shape ``nav_shape`` from a
     CSR encoding: ``values`` is the dense ``(N_total, *trailing)`` buffer,
     ``offsets`` is the cumulative row-count index built by
     :func:`flatten_to_csr`.
+
+    An object ``values`` holds strings: each cell becomes a unicode array
+    again, or a single string when ``scalar_cells`` is set.
     """
-    cells = np.split(np.asarray(values), offsets[1:-1], axis=0)
+    values = np.asarray(values)
+    strings = values.dtype == object
+    cells = np.split(values, offsets[1:-1], axis=0)
     new_data = np.empty(shape=nav_shape, dtype=object)
     for idx, i in enumerate(np.ndindex(nav_shape)):
-        new_data[i] = cells[idx]
+        cell = cells[idx]
+        if strings:
+            cell = cell.astype(str)
+            if scalar_cells:
+                cell = cell[0]
+        new_data[i] = cell
     return new_data
 
 
@@ -387,10 +427,13 @@ class HierarchicalReader:
         values = group[dataset_key]
         offsets = np.asarray(group[f"_ragged_offsets_{dataset_key}"][:])
         nav_shape = tuple(int(s) for s in values.attrs["_ragged_nav_shape"])
+        scalar_cells = bool(values.attrs.get("_ragged_scalar_cells", False))
         values_da = da.from_array(values, chunks=values.chunks)
 
         if not nav_shape:
-            block = dask.delayed(unflatten_from_csr)(values_da[:], offsets, nav_shape)
+            block = dask.delayed(unflatten_from_csr)(
+                values_da[:], offsets, nav_shape, scalar_cells
+            )
             return da.from_delayed(block, shape=nav_shape, dtype=object)
 
         n_outer = nav_shape[0]
@@ -420,7 +463,7 @@ class HierarchicalReader:
 
         def _reconstruct(block_values, block_offsets, shape):
             local_offsets = block_offsets - block_offsets[0]
-            return unflatten_from_csr(block_values, local_offsets, shape)
+            return unflatten_from_csr(block_values, local_offsets, shape, scalar_cells)
 
         blocks = []
         for start in range(0, n_outer, outer_chunk):
@@ -848,6 +891,8 @@ class HierarchicalWriter:
     target_size = 1e6
     _unicode_kwds = None
     _is_hdf5 = False
+    # Whether ragged strings use the CSR encoding (see `_write_csr_strings`).
+    _csr_strings = False
 
     def __init__(self, file, signal, group, **kwds):
         """Initialize a generic file writer for hierarchical data storage types.
@@ -894,7 +939,11 @@ class HierarchicalWriter:
         datasets in the file.
         """
         if key in group:
-            for attr in ("_ragged_encoding", "_ragged_nav_shape"):
+            for attr in (
+                "_ragged_encoding",
+                "_ragged_nav_shape",
+                "_ragged_scalar_cells",
+            ):
                 if attr in group[key].attrs:
                     del group[key].attrs[attr]
         for sidecar in (f"_ragged_offsets_{key}", f"_ragged_shapes_{key}"):
@@ -924,6 +973,7 @@ class HierarchicalWriter:
         `overwrite_dataset`, chunked and compressed like any other dataset.
         """
         values, offsets = flatten_to_csr(cells, trailing_shape, dtype)
+        strings = dtype.kind == "U"
         # Chunk `values` explicitly rather than leaving it to the backend's
         # automatic chunking, which has no idea this is a row-oriented buffer:
         # h5py splits the trailing dimension (e.g. (2492, 1) for an (N, 2)
@@ -940,14 +990,18 @@ class HierarchicalWriter:
             values_chunks = (rows_per_chunk,) + trailing_shape
         else:
             values_chunks = None
-        cls.overwrite_dataset(
-            group,
-            values,
-            key,
-            chunks=values_chunks,
-            show_progressbar=show_progressbar,
-            **kwds,
-        )
+        if strings:
+            # An object array would be taken for ragged data again.
+            cls._write_csr_strings(group, values, key, values_chunks, **kwds)
+        else:
+            cls.overwrite_dataset(
+                group,
+                values,
+                key,
+                chunks=values_chunks,
+                show_progressbar=show_progressbar,
+                **kwds,
+            )
         cls.overwrite_dataset(
             group,
             offsets,
@@ -957,6 +1011,19 @@ class HierarchicalWriter:
         )
         group[key].attrs["_ragged_encoding"] = "csr"
         group[key].attrs["_ragged_nav_shape"] = list(nav_shape)
+        if strings and cells[0].ndim == 0:
+            group[key].attrs["_ragged_scalar_cells"] = True
+
+    @classmethod
+    def _write_csr_strings(cls, group, values, key, chunks, **kwds):
+        """Write the object ``values`` of a ragged string array as strings.
+
+        Only called for backends that set ``_csr_strings``, which must
+        implement it.
+        """
+        raise NotImplementedError(
+            f"{cls.__name__} does not store ragged strings with the CSR encoding."
+        )
 
     @classmethod
     def overwrite_dataset(
@@ -1043,7 +1110,9 @@ class HierarchicalWriter:
                 # ZARR_V3_PLAN.md "Phase 3b". Lazy (dask-backed) ragged
                 # arrays keep using the generic per-cell encoding below; CSR
                 # write support for lazy input is a documented follow-up.
-                cells, trailing_shape, common_dtype = csr_cells(data)
+                cells, trailing_shape, common_dtype = csr_cells(
+                    data, strings=cls._csr_strings
+                )
                 if cells is not None:
                     cls._write_ragged_csr(
                         group,

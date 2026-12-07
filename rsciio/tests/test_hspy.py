@@ -1182,6 +1182,51 @@ def test_csr_cells_detection(cells, fits):
         assert dtype == np.asarray(cells[0]).dtype
 
 
+@pytest.mark.parametrize(
+    ("cells", "fits"),
+    [
+        ([np.array(["a", "bb"]), np.array(["ccc"])], True),  # widths differ
+        ([["a", "bb"], ["c"]], True),  # lists of strings
+        ([np.array([["a", "b"]]), np.array([["c", "d"], ["e", "f"]])], True),
+        ([np.str_("a"), np.str_("bb")], True),  # single strings
+        ([np.array(["a"]), np.array([["b"]])], False),  # ndim differs
+        ([np.array(["a"]), np.arange(2.0)], False),  # strings and numbers
+        ([np.array(["a"]), np.str_("b")], False),  # array and single string
+        ([np.array(["a"], dtype=object), np.array(["b"], dtype=object)], False),
+    ],
+)
+def test_csr_cells_detection_strings(cells, fits):
+    # Strings only fit when the backend asks for them (zspy); they are
+    # returned with the generic unicode dtype, whatever their widths.
+    from rsciio._hierarchical import csr_cells
+
+    data = np.empty((len(cells),), dtype=object)
+    for i, cell in enumerate(cells):
+        data[i] = cell
+
+    assert csr_cells(data)[0] is None
+    collected, trailing_shape, dtype = csr_cells(data, strings=True)
+    assert (collected is not None) is fits
+    if fits:
+        assert dtype == np.dtype("U")
+        assert trailing_shape == np.asarray(cells[0]).shape[1:]
+
+
+def test_ragged_strings_hspy_keep_generic_encoding(tmp_path):
+    # The CSR string encoding is zspy only: hspy files are unchanged.
+    import h5py
+
+    data = np.empty((2,), dtype=object)
+    data[0] = np.array(["a", "bb"])
+    data[1] = np.array(["c"])
+    fname = tmp_path / "strings.hspy"
+    hs.signals.BaseSignal(data, ragged=True).save(fname)
+    with h5py.File(fname, "r") as f:
+        group = f["Experiments/__unnamed__"]
+        assert "_ragged_encoding" not in group["data"].attrs
+        assert "_ragged_shapes_data" in group
+
+
 def test_format_version_bumped_for_csr():
     # The CSR encoding is a new on-disk format: readers predating it would
     # silently misread such a dataset as a plain dense array, so the format

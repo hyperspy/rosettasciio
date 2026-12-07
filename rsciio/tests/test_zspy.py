@@ -147,6 +147,45 @@ class TestZspy:
         assert "_ragged_offsets_data" in f["Experiments/__unnamed__"]
         assert "_ragged_shapes_data" not in f["Experiments/__unnamed__"]
 
+    @pytest.mark.parametrize(
+        "cells",
+        [
+            [np.array(["a", "bb"]), np.array(["ünïcode ✓", ""]), np.array([], "U1")],
+            [["a", "bb"], ["c"], ["d", "e", "f"]],
+            [
+                np.array([["a", "b"]]),
+                np.array([["c", "d"], ["e", "ffff"]]),
+                np.empty((0, 2), "U1"),
+            ],
+            ["a", "bbb", ""],
+        ],
+        ids=["arrays", "lists", "2d", "single"],
+    )
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_ragged_strings_use_csr_encoding(self, tmp_path, cells, lazy):
+        # Ragged strings are stored as CSR with a vlen-utf8 `values` array, a
+        # codec both zarr 2 and zarr 3 read (zarr 3 has no MsgPack type).
+        filename = tmp_path / "strings.zspy"
+        data = np.empty((3,), dtype=object)
+        for i, cell in enumerate(cells):
+            data[i] = cell
+        hs.signals.BaseSignal(data, ragged=True).save(filename)
+
+        f = zarr.open(filename.__str__(), mode="r")
+        d = f["Experiments/__unnamed__/data"]
+        assert d.attrs["_ragged_encoding"] == "csr"
+        assert [c.codec_id for c in d.filters] == ["vlen-utf8"]
+        assert "_ragged_shapes_data" not in f["Experiments/__unnamed__"]
+        assert d.attrs.get("_ragged_scalar_cells", False) is isinstance(cells[0], str)
+
+        s2 = hs.load(filename, lazy=lazy)
+        out = s2.data.compute() if lazy else s2.data
+        for i, cell in enumerate(cells):
+            if isinstance(cell, str):
+                assert out[i] == cell
+            else:
+                np.testing.assert_array_equal(out[i], np.asarray(cell))
+
     @zarr_v2_only
     @pytest.mark.parametrize("heterogeneous", ["shape", "dtype"])
     def test_ragged_heterogeneous_uses_generic_encoding(self, tmp_path, heterogeneous):
@@ -479,22 +518,23 @@ def test_save_ragged_numeric_zarr3(tmp_path, lazy):
         np.testing.assert_array_equal(s2.data[i], data[i])
 
 
-def _ragged_strings():
+def _ragged_mixed_shapes():
     data = np.empty((2,), dtype=object)
-    data[0] = np.array(["a", "bb"])
-    data[1] = np.array(["c"])
+    data[0] = np.zeros((2, 2))
+    data[1] = np.zeros((1, 3))
     return data
 
 
 @zarr_v3_only
 @pytest.mark.parametrize("lazy", [False, True])
-def test_save_ragged_strings_zarr3_raises(tmp_path, lazy):
-    # Ragged strings still need zarr 2's MsgPack codec. The failure must say
-    # so rather than surfacing an error from deep inside zarr, and it must
-    # come before an existing file is opened for writing, lazy data included.
+def test_save_ragged_mixed_shapes_zarr3_raises(tmp_path, lazy):
+    # Cells of mixed trailing shapes still need zarr 2's VLenArray codec. The
+    # failure must say so rather than surfacing an error from deep inside
+    # zarr, and it must come before an existing file is opened for writing,
+    # lazy data included.
     filename = tmp_path / "ragged.zspy"
     hs.signals.Signal1D(np.arange(10.0)).save(filename)
-    s = hs.signals.BaseSignal(_ragged_strings(), ragged=True)
+    s = hs.signals.BaseSignal(_ragged_mixed_shapes(), ragged=True)
     if lazy:
         s = s.as_lazy()
     with pytest.raises(
@@ -505,15 +545,15 @@ def test_save_ragged_strings_zarr3_raises(tmp_path, lazy):
 
 
 @zarr_v3_only
-def test_save_ragged_strings_zarr3_write_dataset_false(tmp_path):
-    # With write_dataset=False the main data is not written, so ragged
-    # strings there must not block a metadata-only save.
+def test_save_ragged_unsaveable_zarr3_write_dataset_false(tmp_path):
+    # With write_dataset=False the main data is not written, so ragged data
+    # zarr 3 cannot write there must not block a metadata-only save.
     filename = tmp_path / "ragged.zspy"
     numeric = np.empty((2,), dtype=object)
     numeric[0] = np.zeros((2, 2))
     numeric[1] = np.ones((3, 2))
     hs.signals.BaseSignal(numeric, ragged=True).save(filename)
-    s = hs.signals.BaseSignal(_ragged_strings(), ragged=True)
+    s = hs.signals.BaseSignal(_ragged_mixed_shapes(), ragged=True)
     s.metadata.Signal.quantity = "updated"
     s.save(filename, overwrite=True, write_dataset=False)
     s2 = hs.load(filename)

@@ -107,6 +107,32 @@ class ZspyWriter(HierarchicalWriter):
         super().__init__(file, signal, expg, **kwargs)
         self.Dataset = zarr.Array
 
+    # Ragged strings are stored as CSR with a ``vlen-utf8`` values array: a
+    # codec zarr 2 and zarr 3 both read, unlike ``MsgPack``.
+    _csr_strings = True
+
+    @classmethod
+    def _write_csr_strings(cls, group, values, key, chunks, **kwds):
+        if key in group:
+            del group[key]
+        if ZARR_V3:
+            # In zarr format 2, zarr 3 writes `str` with the same `vlen-utf8`
+            # codec as zarr 2.
+            kwds = dict(kwds, chunks=chunks if chunks is not None else True)
+            dset = group.create_array(
+                name=key, shape=values.shape, dtype=str, **cls._zarr3_array_kwds(kwds)
+            )
+            dset[...] = values
+            return
+        group.create_dataset(
+            key,
+            data=values,
+            dtype=object,
+            object_codec=numcodecs.VLenUTF8(),
+            chunks=chunks if chunks is not None else True,
+            **kwds,
+        )
+
     @staticmethod
     def _zarr3_array_kwds(kwds):
         """Translate zarr 2 array-creation keywords to zarr 3's spelling.
@@ -185,9 +211,10 @@ class ZspyWriter(HierarchicalWriter):
             # object codecs, which zarr 3 does not have.
             raise NotImplementedError(
                 f"The ragged array {key!r} cannot be saved to zspy with zarr 3: "
-                "its cells are not numeric arrays sharing the same trailing "
-                "shape (for example strings, lists or mixed shapes), which "
-                "needs the zarr 2 object codecs `VLenArray`/`MsgPack`. Install "
+                "its cells are not numeric or string arrays sharing one dtype "
+                "and trailing shape (for example mixed shapes or dtypes, or "
+                "other Python objects), which needs the zarr 2 object codecs "
+                "`VLenArray`/`MsgPack`. Install "
                 "`zarr<3` to save this signal, or save it as `.hspy` instead."
             )
         if not is_dask_array(data):
@@ -314,7 +341,7 @@ def _prepare_ragged_zarr3(obj, path="", skip=()):
         return (tuple(new) if isinstance(obj, tuple) else new), None
     if (isinstance(obj, np.ndarray) or is_dask_array(obj)) and obj.dtype == object:
         data = obj.compute() if is_dask_array(obj) else obj
-        cells, _, _ = csr_cells(data)
+        cells, _, _ = csr_cells(data, strings=ZspyWriter._csr_strings)
         if cells is None:
             return obj, path
         return data, None
@@ -404,9 +431,10 @@ def file_writer(
         if unsaveable is not None:
             raise NotImplementedError(
                 f"The ragged array {unsaveable!r} cannot be saved to zspy with "
-                "zarr 3: its cells are not numeric arrays sharing the same "
-                "trailing shape (for example strings, lists or mixed shapes), "
-                "which needs the zarr 2 object codecs `VLenArray`/`MsgPack`. "
+                "zarr 3: its cells are not numeric or string arrays sharing one "
+                "dtype and trailing shape (for example mixed shapes or dtypes, "
+                "or other Python objects), which needs the zarr 2 object codecs "
+                "`VLenArray`/`MsgPack`. "
                 "Install `zarr<3` to save this signal, or save it as `.hspy` "
                 "instead. Nothing was written."
             )

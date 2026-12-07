@@ -167,8 +167,11 @@ class TestZspy:
         out = s2.data.compute() if lazy else s2.data
         for i, cell in enumerate(cells):
             if isinstance(cell, str):
+                assert isinstance(out[i], str)
                 assert out[i] == cell
             else:
+                # Unicode again, whichever string dtype zarr returned.
+                assert out[i].dtype.kind == "U"
                 np.testing.assert_array_equal(out[i], np.asarray(cell))
 
     @pytest.mark.parametrize("heterogeneous", ["shape", "dtype"])

@@ -1227,6 +1227,21 @@ def test_ragged_strings_hspy_keep_generic_encoding(tmp_path):
         assert "_ragged_shapes_data" in group
 
 
+@zspy_marker
+@pytest.mark.parametrize("trailing", [(0,), (2, 0)])
+def test_save_ragged_empty_trailing_dimension(tmp_path, file, trailing):
+    # Cells with a zero-length trailing dimension give an empty CSR buffer
+    # such as (5, 0), which must not get an explicit (zero) chunk shape.
+    data = np.empty((2,), dtype=object)
+    data[0] = np.zeros((2,) + trailing)
+    data[1] = np.zeros((3,) + trailing)
+    fname = tmp_path / file
+    hs.signals.BaseSignal(data, ragged=True).save(fname)
+    s2 = hs.load(fname)
+    for i in range(2):
+        np.testing.assert_array_equal(s2.data[i], data[i])
+
+
 def test_format_version_bumped_for_csr():
     # The CSR encoding is a new on-disk format: readers predating it would
     # silently misread such a dataset as a plain dense array, so the format

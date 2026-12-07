@@ -206,11 +206,13 @@ def unflatten_from_csr(values, offsets, nav_shape, scalar_cells=False):
     ``offsets`` is the cumulative row-count index built by
     :func:`flatten_to_csr`.
 
-    An object ``values`` holds strings: each cell becomes a unicode array
-    again, or a single string when ``scalar_cells`` is set.
+    A string ``values`` (object dtype, or numpy's variable-width
+    ``StringDType``, kind ``"T"``, as zarr 3 returns ``vlen-utf8`` data)
+    holds strings: each cell becomes a unicode array again, or a single
+    string when ``scalar_cells`` is set.
     """
     values = np.asarray(values)
-    strings = values.dtype == object
+    strings = values.dtype.kind in "OT"
     cells = np.split(values, offsets[1:-1], axis=0)
     new_data = np.empty(shape=nav_shape, dtype=object)
     for idx, i in enumerate(np.ndindex(nav_shape)):

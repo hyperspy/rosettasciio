@@ -930,10 +930,11 @@ class HierarchicalWriter:
         # array), so every row-range read has to touch one chunk per column.
         # Keep whole rows together and size the chunk by the writer's usual
         # target, as `get_signal_chunks` would for a normal dataset.
-        # An empty buffer keeps the backend's automatic chunking: h5py rejects
-        # an explicit chunk larger than the dataset in any dimension, which a
-        # zero-length one can never satisfy.
-        if values.shape[0] > 0:
+        # An empty buffer keeps the backend's automatic chunking: chunk
+        # lengths must be positive, and h5py rejects an explicit chunk larger
+        # than the dataset in any dimension, which a zero-length one (in the
+        # first dimension or a trailing one, e.g. (N, 0)) can never satisfy.
+        if values.size > 0:
             row_bytes = values.dtype.itemsize * max(1, int(np.prod(trailing_shape)))
             rows_per_chunk = max(1, int(cls.target_size // max(row_bytes, 1)))
             rows_per_chunk = min(rows_per_chunk, values.shape[0])

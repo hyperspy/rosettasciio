@@ -88,10 +88,17 @@ class _RawStoreV3:
     def __init__(self, store):
         self._store = store
 
+    async def _ensure_open(self):
+        # Before zarr 3.2, ``ZipStore.list()`` assumes the store was opened
+        # by an earlier ``get``/``set``; it isn't when we list first.
+        if not getattr(self._store, "_is_open", True):
+            await self._store._open()
+
     def keys(self):
         from zarr.core.sync import sync
 
         async def _list():
+            await self._ensure_open()
             return [key async for key in self._store.list()]
 
         return sync(_list())
@@ -100,7 +107,11 @@ class _RawStoreV3:
         from zarr.core.buffer import default_buffer_prototype
         from zarr.core.sync import sync
 
-        buf = sync(self._store.get(key, prototype=default_buffer_prototype()))
+        async def _get():
+            await self._ensure_open()
+            return await self._store.get(key, prototype=default_buffer_prototype())
+
+        buf = sync(_get())
         if buf is None:
             raise KeyError(key)
         return buf.to_bytes()
@@ -139,6 +150,12 @@ def open_read_store(filename, mode, storage_options=None):
 
     zarr 2 is handled by ``normalize_store_arg`` in the caller.
     """
+    if isinstance(filename, MutableMapping):
+        # A plain mapping is what zarr 3 itself turns into a ``MemoryStore``;
+        # do it here so the raw byte access used by the preflight works.
+        from zarr.storage import MemoryStore
+
+        return MemoryStore(store_dict=filename, read_only=mode == "r")
     if isinstance(filename, STORE_TYPES):
         return filename
     read_only = mode == "r"
@@ -344,7 +361,14 @@ class LegacyAwareGroup:
         return iter(self.keys())
 
     def __contains__(self, key):
-        return key in self.keys()
+        # Accept nested paths ("Analysis/models") like ``zarr.Group`` does.
+        head, _, rest = str(key).strip("/").partition("/")
+        if head not in self.keys():
+            return False
+        if not rest:
+            return True
+        node = self[head]
+        return isinstance(node, LegacyAwareGroup) and rest in node
 
     def __getitem__(self, key):
         path = self._child(key)

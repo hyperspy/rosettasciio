@@ -274,26 +274,51 @@ def _consolidate_metadata(store):
         zarr.convenience.consolidate_metadata(store)
 
 
-def _find_unsaveable_ragged(obj, path=""):
-    """Return the path of the first eager ragged array CSR cannot encode.
+def _prepare_ragged_zarr3(obj, path="", skip=()):
+    """Compute lazy ragged arrays and find the first one CSR cannot encode.
 
-    Lazy ragged arrays are not inspected: that would compute them twice.
+    Returns ``(obj, unsaveable_path)``. Lazy ragged arrays are computed here,
+    before the store is opened, so the check also covers them; the computed
+    arrays are returned in place of the lazy ones so that they are not
+    computed a second time when written. Containers that hold a computed
+    array are copied: the caller's dictionary is left as it was. Paths in
+    ``skip`` are neither computed nor checked.
     """
+    if path in skip:
+        return obj, None
     if isinstance(obj, dict):
+        new = None
         for key, value in obj.items():
-            found = _find_unsaveable_ragged(value, f"{path}/{key}" if path else key)
+            child, found = _prepare_ragged_zarr3(
+                value, f"{path}/{key}" if path else str(key), skip
+            )
             if found is not None:
-                return found
-    elif isinstance(obj, (list, tuple)):
+                return obj, found
+            if child is not value:
+                if new is None:
+                    new = dict(obj)
+                new[key] = child
+        return (obj if new is None else new), None
+    if isinstance(obj, (list, tuple)):
+        new = None
         for i, value in enumerate(obj):
-            found = _find_unsaveable_ragged(value, f"{path}/{i}")
+            child, found = _prepare_ragged_zarr3(value, f"{path}/{i}", skip)
             if found is not None:
-                return found
-    elif isinstance(obj, np.ndarray) and obj.dtype == object:
-        cells, _, _ = csr_cells(obj)
+                return obj, found
+            if child is not value:
+                if new is None:
+                    new = list(obj)
+                new[i] = child
+        if new is None:
+            return obj, None
+        return (tuple(new) if isinstance(obj, tuple) else new), None
+    if (isinstance(obj, np.ndarray) or is_dask_array(obj)) and obj.dtype == object:
+        data = obj.compute() if is_dask_array(obj) else obj
+        cells, _, _ = csr_cells(data)
         if cells is None:
-            return path
-    return None
+            return obj, path
+        return data, None
+    return obj, None
 
 
 def file_writer(
@@ -372,7 +397,10 @@ def file_writer(
     if ZARR_V3:
         # Opening the store for writing wipes an existing file, so refuse
         # ragged data zarr 3 cannot write before touching anything.
-        unsaveable = _find_unsaveable_ragged(signal)
+        # The main data is not written when ``write_dataset=False``.
+        signal, unsaveable = _prepare_ragged_zarr3(
+            signal, skip=() if write_dataset else ("data",)
+        )
         if unsaveable is not None:
             raise NotImplementedError(
                 f"The ragged array {unsaveable!r} cannot be saved to zspy with "

@@ -479,17 +479,77 @@ def test_save_ragged_numeric_zarr3(tmp_path, lazy):
         np.testing.assert_array_equal(s2.data[i], data[i])
 
 
-@zarr_v3_only
-def test_save_ragged_strings_zarr3_raises(tmp_path):
-    # Ragged strings still need zarr 2's MsgPack codec. The failure must say
-    # so rather than surfacing an error from deep inside zarr.
+def _ragged_strings():
     data = np.empty((2,), dtype=object)
     data[0] = np.array(["a", "bb"])
     data[1] = np.array(["c"])
+    return data
+
+
+@zarr_v3_only
+@pytest.mark.parametrize("lazy", [False, True])
+def test_save_ragged_strings_zarr3_raises(tmp_path, lazy):
+    # Ragged strings still need zarr 2's MsgPack codec. The failure must say
+    # so rather than surfacing an error from deep inside zarr, and it must
+    # come before an existing file is opened for writing, lazy data included.
+    filename = tmp_path / "ragged.zspy"
+    hs.signals.Signal1D(np.arange(10.0)).save(filename)
+    s = hs.signals.BaseSignal(_ragged_strings(), ragged=True)
+    if lazy:
+        s = s.as_lazy()
     with pytest.raises(
         NotImplementedError, match="cannot be saved to zspy with zarr 3"
     ):
-        hs.signals.BaseSignal(data, ragged=True).save(tmp_path / "ragged.zspy")
+        s.save(filename, overwrite=True)
+    np.testing.assert_array_equal(hs.load(filename).data, np.arange(10.0))
+
+
+@zarr_v3_only
+def test_save_ragged_strings_zarr3_write_dataset_false(tmp_path):
+    # With write_dataset=False the main data is not written, so ragged
+    # strings there must not block a metadata-only save.
+    filename = tmp_path / "ragged.zspy"
+    numeric = np.empty((2,), dtype=object)
+    numeric[0] = np.zeros((2, 2))
+    numeric[1] = np.ones((3, 2))
+    hs.signals.BaseSignal(numeric, ragged=True).save(filename)
+    s = hs.signals.BaseSignal(_ragged_strings(), ragged=True)
+    s.metadata.Signal.quantity = "updated"
+    s.save(filename, overwrite=True, write_dataset=False)
+    s2 = hs.load(filename)
+    assert s2.metadata.Signal.quantity == "updated"
+    for i in range(2):
+        np.testing.assert_array_equal(s2.data[i], numeric[i])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_save_load_dict_store(lazy):
+    # A plain mapping is a valid zarr store with either zarr version. HyperSpy
+    # does not pass a dict through, so call the rsciio API directly.
+    from rsciio.zspy import file_reader, file_writer
+
+    s = hs.signals.Signal1D(np.arange(12.0).reshape(3, 4))
+    signal = s._to_dictionary(add_models=True)
+    signal["package_info"] = {"package": "hyperspy", "package_version": "2"}
+    store = {}
+    file_writer(store, signal)
+    d = file_reader(store, lazy=lazy)[0]
+    np.testing.assert_array_equal(np.asarray(d["data"]), s.data)
+
+
+@pytest.mark.parametrize("trailing", [(0,), (2, 0)])
+@pytest.mark.parametrize("extension", ["zspy", "hspy"])
+def test_save_ragged_empty_trailing_dimension(tmp_path, trailing, extension):
+    # Cells with a zero-length trailing dimension give an empty CSR buffer
+    # such as (5, 0), which must not get an explicit (zero) chunk shape.
+    data = np.empty((2,), dtype=object)
+    data[0] = np.zeros((2,) + trailing)
+    data[1] = np.zeros((3,) + trailing)
+    filename = tmp_path / f"ragged.{extension}"
+    hs.signals.BaseSignal(data, ragged=True).save(filename)
+    s2 = hs.load(filename)
+    for i in range(2):
+        np.testing.assert_array_equal(s2.data[i], data[i])
 
 
 LEGACY_RAGGED = Path(__file__).parent / "data" / "zspy" / "legacy_ragged_zarr2.zspy"
@@ -506,6 +566,27 @@ def test_read_legacy_ragged_zarr2_file(lazy):
     for i in np.ndindex(2, 3):
         expected = np.arange((i[0] * 3 + i[1] + 1) * 2, dtype=float).reshape(-1, 2)
         np.testing.assert_array_equal(s.data[i], expected)
+
+
+@zarr_v3_only
+def test_legacy_group_nested_membership():
+    # The reader tests nested paths such as "Analysis/models" with `in`; the
+    # wrapper used for legacy files must answer them like zarr.Group does.
+    from rsciio.zspy._api import _open_zspy_group, _validate_zspy_codecs
+    from rsciio.zspy._compat import LegacyAwareGroup
+
+    store = zarr.storage.ZipStore(LEGACY_RAGGED, mode="r")
+    try:
+        group = _open_zspy_group(store, _validate_zspy_codecs(store), mode="r")
+        assert isinstance(group, LegacyAwareGroup)
+        assert "Experiments" in group
+        assert "Experiments/legacy ragged/data" in group
+        assert "/Experiments/legacy ragged/metadata/General" in group
+        assert "Experiments/legacy ragged/missing" not in group
+        assert "Experiments/legacy ragged/data/x" not in group
+        assert "Analysis/models" not in group
+    finally:
+        store.close()
 
 
 def test_consolidated_metadata_pickle_rejected(tmp_path):

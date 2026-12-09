@@ -571,11 +571,14 @@ other member of the development team before being merged.</p>
 <li><p>Check spelling using <code class="docutils literal notranslate"><span class="pre">codespell</span></code></p></li>
 <li><p>Update test data registry (Unix only)</p></li>
 <li><p>Block AI <code class="docutils literal notranslate"><span class="pre">Co-authored-by:</span></code> trailers at the commit-msg stage</p></li>
-<li><p>Keep the pinned HyperSpy AI policy block in <code class="docutils literal notranslate"><span class="pre">AGENTS.md</span></code> synchronized</p></li>
 </ul>
 <p>These can be run locally by using <a class="reference external" href="https://pre-commit.com">pre-commit</a>.
 Alternatively, the comment <code class="docutils literal notranslate"><span class="pre">pre-commit.ci</span> <span class="pre">autofix</span></code> can be added to a PR to fix the formatting
 using <a class="reference external" href="https://pre-commit.ci">pre-commit.ci</a>.</p>
+<p>The <code class="docutils literal notranslate"><span class="pre">compliance</span></code> workflow checks that the AI policy block in <code class="docutils literal notranslate"><span class="pre">AGENTS.md</span></code>
+matches the shared policy. A separate workflow checks daily at 03:17 UTC and
+can also be run manually. It opens or updates a pull request when the block
+needs updating; the block is updated when that pull request is merged.</p>
 </section>
 </section>
 <section id="defining-new-rosettasciio-plugins">

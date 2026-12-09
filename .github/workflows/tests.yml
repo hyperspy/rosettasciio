@@ -157,12 +157,12 @@ jobs:
           # with recent versions of free-threaded python, there are issues with
           # installing from a git repository or source
           # for now, install from pypi, as this is working...
-          pip install hyperspy --no-deps
+          pip install 'hyperspy>=2.6.0' --no-deps
 
       - name: Install hyperspy and exspy (release)
         if: ${{ matrix.HYPERSPY_VERSION == 'release' && ! endsWith(matrix.PYTHON_VERSION, 't') }}
         run: |
-          pip install hyperspy exspy
+          pip install 'hyperspy>=2.6.0' exspy
 
       - name: Install hyperspy and exspy (dev)
         if: ${{ matrix.HYPERSPY_VERSION == 'dev' && ! endsWith(matrix.PYTHON_VERSION, 't') }}

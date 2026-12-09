@@ -29,7 +29,11 @@ from rsciio._docstrings import SHOW_PROGRESSBAR_DOC
 from rsciio.utils._array import is_dask_array
 from rsciio.utils._tools import ensure_unicode
 
-version = "3.3"
+# 3.4 adds the CSR (dense values + offsets) encoding for ragged arrays with a
+# uniform numeric per-position shape. Readers older than 3.4 don't know about
+# the `_ragged_encoding` attribute and would silently misread such a dataset as
+# a plain dense array, so the bump is what makes them warn.
+version = "3.4"
 
 default_version = Version(version)
 
@@ -86,6 +90,141 @@ def unflatten_data(data, shape, is_hdf5=False):
 
 
 # ---------------------------------
+# CSR (dense buffer + offsets) encoding for "vector-shaped" ragged arrays:
+# numeric ragged arrays where every cell shares the same trailing shape and
+# only the leading (count) dimension varies, e.g. one (N_i, 2) array of point
+# coordinates per navigation position. Stored as a single dense concatenation
+# of every cell ("values") plus a cumulative row-count index ("offsets"),
+# instead of one independent object-dtype/vlen blob per cell. This sidesteps
+# per-cell codec overhead entirely and lets `values` be chunked/compressed
+# like any ordinary array. Falls back to `flatten_data`/`unflatten_data` above
+# for anything that doesn't fit (heterogeneous shapes, mixed dtypes, and
+# ragged strings unless the backend opts in with ``_csr_strings``).
+#
+# Ragged strings: a backend that sets ``_csr_strings`` (zspy) stores ``values``
+# as a variable-length UTF-8 string array instead, so the cells need no
+# object codec. Cells that are single strings rather than arrays of them are
+# stored one row each and flagged with ``_ragged_scalar_cells``.
+
+# Rough number of dask blocks the CSR reader aims for when reconstructing a
+# ragged array. Only a performance knob -- it trades per-task overhead against
+# block size and read amplification.
+_CSR_TARGET_BLOCKS = 16
+
+
+def csr_cells(x, strings=False):
+    """
+    Check whether ragged array ``x`` (dtype=object, arbitrary nav shape) fits
+    the CSR encoding, collecting its cells in the same pass.
+
+    To fit, every cell must be a plain numeric array sharing the same trailing
+    shape, with only the leading dimension free to vary. With ``strings``,
+    cells that are all unicode string arrays (of any width) also fit, as do
+    cells that are all single strings; the returned dtype then has kind
+    ``"U"``.
+
+    Returns ``(cells, trailing_shape, dtype)`` -- the cells in flattened
+    row-major (C) order, the shared trailing shape (empty for 1-D cells) and
+    the common dtype -- or ``(None, None, None)`` if ``x`` doesn't fit and
+    callers should fall back to the generic object-dtype encoding.
+
+    Inspecting a ``dtype=object`` array means touching every element, so some
+    Python-level iteration is unavoidable. Rather than a branchy per-cell
+    loop, reduce the cells to the set of their ``(dtype, ndim, trailing
+    shape)`` signatures: they fit exactly when that set has one element. That
+    is a single pass of cheap, uniform operations, and the per-cell
+    comparisons collapse into the set's hashing.
+
+    ``ndim`` has to be part of the signature, not just checked on one cell:
+    a 0-d cell has an empty trailing shape too, so it would otherwise be
+    indistinguishable from a 1-D one and blow up later with no leading
+    dimension to count.
+    """
+    cells = list(x.flat)
+    if not cells:
+        return None, None, None
+    try:
+        signature = {(c.dtype, c.ndim, c.shape[1:]) for c in cells}
+    except AttributeError:
+        # A cell isn't an array (a list, say). Convert and retry, rather than
+        # paying a type check per cell on the overwhelmingly common path.
+        cells = [c if type(c) is np.ndarray else np.asarray(c) for c in cells]
+        signature = {(c.dtype, c.ndim, c.shape[1:]) for c in cells}
+    if len(signature) != 1 and strings:
+        # String cells differ in width ("<U1", "<U5"), which is not a
+        # difference CSR cares about: their values are stored by length.
+        signature = {
+            (np.dtype("U") if d.kind == "U" else d, n, t) for d, n, t in signature
+        }
+    if len(signature) != 1:
+        return None, None, None
+    common_dtype, ndim, trailing_shape = signature.pop()
+    if strings and common_dtype.kind == "U":
+        return cells, trailing_shape, np.dtype("U")
+    if ndim == 0 or common_dtype.hasobject or common_dtype.kind in "US":
+        return None, None, None
+    return cells, trailing_shape, common_dtype
+
+
+def flatten_to_csr(cells, trailing_shape, dtype):
+    """
+    Convert the cells collected by :func:`csr_cells` into a CSR
+    (values, offsets) pair: ``values`` is their dense concatenation along
+    axis 0, in flattened row-major (C) order; ``offsets`` is the
+    ``(len(cells) + 1,)`` cumulative row-count index into ``values``, so cell
+    ``i`` is ``values[offsets[i]:offsets[i + 1]]``.
+
+    String cells (``dtype.kind == "U"``) give an object ``values`` array of
+    Python strings, filled cell by cell: concatenating them would pad every
+    string to the longest one. A single-string (0-d) cell takes one row.
+    """
+    offsets = np.zeros(len(cells) + 1, dtype=np.int64)
+    np.cumsum(
+        np.fromiter(
+            (c.shape[0] if c.ndim else 1 for c in cells),
+            dtype=np.int64,
+            count=len(cells),
+        ),
+        out=offsets[1:],
+    )
+    if dtype.kind == "U":
+        values = np.empty((int(offsets[-1]),) + trailing_shape, dtype=object)
+        for cell, start, stop in zip(cells, offsets[:-1], offsets[1:]):
+            values[start:stop] = cell.reshape((stop - start,) + trailing_shape)
+        return values, offsets
+    if offsets[-1] == 0:
+        values = np.empty((0,) + trailing_shape, dtype=dtype)
+    else:
+        values = np.concatenate(cells, axis=0)
+    return values, offsets
+
+
+def unflatten_from_csr(values, offsets, nav_shape, scalar_cells=False):
+    """
+    Reconstruct a ragged (dtype=object) array of shape ``nav_shape`` from a
+    CSR encoding: ``values`` is the dense ``(N_total, *trailing)`` buffer,
+    ``offsets`` is the cumulative row-count index built by
+    :func:`flatten_to_csr`.
+
+    A string ``values`` (object dtype, or numpy's variable-width
+    ``StringDType``, kind ``"T"``, as zarr 3 returns ``vlen-utf8`` data)
+    holds strings: each cell becomes a unicode array again, or a single
+    string when ``scalar_cells`` is set.
+    """
+    values = np.asarray(values)
+    strings = values.dtype.kind in "OT"
+    cells = np.split(values, offsets[1:-1], axis=0)
+    new_data = np.empty(shape=nav_shape, dtype=object)
+    for idx, i in enumerate(np.ndindex(nav_shape)):
+        cell = cells[idx]
+        if strings:
+            # Through object: numpy cannot cast StringDType to "U" without
+            # an explicit width.
+            cell = cell.astype(object).astype(str)
+            if scalar_cells:
+                cell = cell[0]
+        new_data[i] = cell
+    return new_data
 
 
 def get_signal_chunks(shape, dtype, signal_axes=None, target_size=1e6):
@@ -277,12 +416,85 @@ class HierarchicalReader:
 
         return exp_dict_list
 
+    def _read_csr_array(self, group, dataset_key):
+        """
+        Reconstruct a ragged (dtype=object) array from the dense CSR
+        (values + offsets) encoding written by
+        :meth:`HierarchicalWriter._write_ragged_csr`. Always returns a dask
+        array (mirroring the generic ragged path in :meth:`_read_array`) --
+        callers `.compute()` it when an eager result is wanted.
+        """
+        import dask
+        import dask.array as da
+
+        values = group[dataset_key]
+        offsets = np.asarray(group[f"_ragged_offsets_{dataset_key}"][:])
+        nav_shape = tuple(int(s) for s in values.attrs["_ragged_nav_shape"])
+        scalar_cells = bool(values.attrs.get("_ragged_scalar_cells", False))
+        values_da = da.from_array(values, chunks=values.chunks)
+
+        if not nav_shape:
+            block = dask.delayed(unflatten_from_csr)(
+                values_da[:], offsets, nav_shape, scalar_cells
+            )
+            return da.from_delayed(block, shape=nav_shape, dtype=object)
+
+        n_outer = nav_shape[0]
+        inner_shape = nav_shape[1:]
+        inner_size = int(np.prod(inner_shape)) if inner_shape else 1
+
+        # Chunk along the outermost nav axis only, keeping inner nav dims
+        # whole per block: since `offsets` is in flattened row-major (C)
+        # order, this keeps each block's row range in `values` contiguous,
+        # with no need to special-case partial rows of a multi-D nav grid.
+        # The block size itself is only a performance knob -- any value is
+        # correct -- but it wants to be at least one physical chunk of
+        # `values` (so a block doesn't straddle chunks needlessly) while
+        # still emitting few enough blocks that per-task overhead stays
+        # amortized. Sizing it purely from the physical chunk is not enough:
+        # h5py's automatic chunking picks far smaller chunks than zarr's, and
+        # the block size then collapses to a single outer index, i.e. one
+        # dask task per nav row.
+        values_chunk_rows = values_da.chunks[0][0] if values_da.chunks[0] else 1
+        total_rows = int(offsets[-1])
+        rows_per_block = max(values_chunk_rows, -(-total_rows // _CSR_TARGET_BLOCKS))
+        frames_per_block = max(
+            1, int(np.searchsorted(offsets, rows_per_block, side="right"))
+        )
+        outer_chunk = max(1, frames_per_block // max(inner_size, 1))
+        outer_chunk = min(outer_chunk, n_outer) if n_outer else 1
+
+        def _reconstruct(block_values, block_offsets, shape):
+            local_offsets = block_offsets - block_offsets[0]
+            return unflatten_from_csr(block_values, local_offsets, shape, scalar_cells)
+
+        blocks = []
+        for start in range(0, n_outer, outer_chunk):
+            stop = min(n_outer, start + outer_chunk)
+            frame_start = start * inner_size
+            frame_stop = stop * inner_size
+            s, e = int(offsets[frame_start]), int(offsets[frame_stop])
+            block_offsets = offsets[frame_start : frame_stop + 1]
+            block_shape = (stop - start,) + inner_shape
+            delayed_block = dask.delayed(_reconstruct)(
+                values_da[s:e], block_offsets, block_shape
+            )
+            blocks.append(
+                da.from_delayed(delayed_block, shape=block_shape, dtype=object)
+            )
+
+        if not blocks:
+            return da.from_array(np.empty(nav_shape, dtype=object), chunks=nav_shape)
+        return da.concatenate(blocks, axis=0)
+
     def _read_array(self, group, dataset_key):
         # This is a workaround for the lack of support for n-d ragged array
         # in h5py and zarr. There is work in progress for implementation in zarr:
         # https://github.com/zarr-developers/zarr-specs/issues/62 which may be
         # relevant to implement here when available
         data = group[dataset_key]
+        if data.attrs.get("_ragged_encoding") == "csr":
+            return self._read_csr_array(group, dataset_key)
         key = f"_ragged_shapes_{dataset_key}"
         if "ragged_shapes" in group:
             # For file saved with rosettaSciIO <= 0.1
@@ -599,9 +811,11 @@ class HierarchicalReader:
                 dictionary[key] = value
         if not isinstance(group, self.Dataset):
             for key in group.keys():
-                if key.startswith("_ragged_shapes_"):
-                    # array used to parse ragged array, need to skip it
-                    # otherwise, it will wrongly read kwargs when reading
+                if key.startswith("_ragged_shapes_") or key.startswith(
+                    "_ragged_offsets_"
+                ):
+                    # arrays used to parse ragged array, need to skip them
+                    # otherwise, they will wrongly read kwargs when reading
                     # variable length markers as they uses ragged arrays
                     pass
                 elif key.startswith("_sig_"):
@@ -680,6 +894,8 @@ class HierarchicalWriter:
     target_size = 1e6
     _unicode_kwds = None
     _is_hdf5 = False
+    # Whether ragged strings use the CSR encoding (see `_write_csr_strings`).
+    _csr_strings = False
 
     def __init__(self, file, signal, group, **kwds):
         """Initialize a generic file writer for hierarchical data storage types.
@@ -709,6 +925,136 @@ class HierarchicalWriter:
     @staticmethod
     def _store_data(*arg):  # pragma: no cover
         raise NotImplementedError("This method must be implemented by subclasses.")
+
+    @staticmethod
+    def _clear_ragged_state(group, key):
+        """
+        Drop any ragged-array bookkeeping left over from a previous write of
+        ``key``: the CSR marker attributes and both flavours of sidecar
+        dataset.
+
+        Rewriting a key doesn't necessarily recreate its dataset -- when the
+        new shape and dtype happen to match, ``require_dataset`` reuses the
+        existing one -- so without this the old encoding's metadata can
+        survive and make the reader reconstruct the new data the wrong way
+        (e.g. a plain dense array read back as a ragged one). Sidecars from
+        the encoding *not* used by this write would also linger as dead
+        datasets in the file.
+        """
+        if key in group:
+            for attr in (
+                "_ragged_encoding",
+                "_ragged_nav_shape",
+                "_ragged_scalar_cells",
+            ):
+                if attr in group[key].attrs:
+                    del group[key].attrs[attr]
+        for sidecar in (f"_ragged_offsets_{key}", f"_ragged_shapes_{key}"):
+            if sidecar in group:
+                del group[sidecar]
+
+    @classmethod
+    def _write_ragged_csr(
+        cls,
+        group,
+        nav_shape,
+        cells,
+        key,
+        trailing_shape,
+        dtype,
+        show_progressbar=True,
+        **kwds,
+    ):
+        """
+        Write the cells of a ragged array using the dense CSR
+        (values + offsets) encoding (see :func:`flatten_to_csr`) instead of
+        the generic per-cell object-dtype encoding. Only called for eager
+        (non-dask), numeric, uniform-trailing-shape ragged arrays -- the
+        caller already established that, and collected ``cells``, via
+        :func:`csr_cells`. ``values``/``offsets`` are concrete-dtype arrays,
+        so they're written through the ordinary (non-ragged) branch of
+        `overwrite_dataset`, chunked and compressed like any other dataset.
+        """
+        values, offsets = flatten_to_csr(cells, trailing_shape, dtype)
+        strings = dtype.kind == "U"
+        # Chunk `values` explicitly rather than leaving it to the backend's
+        # automatic chunking, which has no idea this is a row-oriented buffer:
+        # h5py splits the trailing dimension (e.g. (2492, 1) for an (N, 2)
+        # array), so every row-range read has to touch one chunk per column.
+        # Keep whole rows together and size the chunk by the writer's usual
+        # target, as `get_signal_chunks` would for a normal dataset.
+        # An empty buffer keeps the backend's automatic chunking: chunk
+        # lengths must be positive, and h5py rejects an explicit chunk larger
+        # than the dataset in any dimension, which a zero-length one (in the
+        # first dimension or a trailing one, e.g. (N, 0)) can never satisfy.
+        if values.size > 0:
+            row_bytes = values.dtype.itemsize * max(1, int(np.prod(trailing_shape)))
+            rows_per_chunk = max(1, int(cls.target_size // max(row_bytes, 1)))
+            rows_per_chunk = min(rows_per_chunk, values.shape[0])
+            values_chunks = (rows_per_chunk,) + trailing_shape
+        else:
+            values_chunks = None
+        if strings:
+            # An object array would be taken for ragged data again.
+            cls._write_csr_strings(group, values, key, values_chunks, **kwds)
+        else:
+            cls.overwrite_dataset(
+                group,
+                values,
+                key,
+                chunks=values_chunks,
+                show_progressbar=show_progressbar,
+                **kwds,
+            )
+        cls.overwrite_dataset(
+            group,
+            offsets,
+            f"_ragged_offsets_{key}",
+            show_progressbar=show_progressbar,
+            **kwds,
+        )
+        group[key].attrs["_ragged_encoding"] = "csr"
+        group[key].attrs["_ragged_nav_shape"] = list(nav_shape)
+        if strings and cells[0].ndim == 0:
+            group[key].attrs["_ragged_scalar_cells"] = True
+
+    @classmethod
+    def _write_csr_strings(cls, group, values, key, chunks, **kwds):
+        """Write the object ``values`` of a ragged string array as strings.
+
+        Only called for backends that set ``_csr_strings``, which must
+        implement it.
+        """
+        raise NotImplementedError(
+            f"{cls.__name__} does not store ragged strings with the CSR encoding."
+        )
+
+    # Compute lazy ragged arrays before writing so they can use the CSR
+    # encoding. Set by backends that cannot write the generic encoding.
+    _compute_lazy_ragged = False
+
+    @classmethod
+    def _create_dataset(cls, group, key, data=None, **kwds):
+        """Create ``key`` in ``group``; overridden like ``_require_dataset``."""
+        return group.create_dataset(key, data=data, **kwds)
+
+    @staticmethod
+    def _prepare_attr(value):
+        """Convert an attribute value to what the backend can store."""
+        return value
+
+    @classmethod
+    def _require_dataset(cls, group, key, **kwds):
+        """
+        Create ``key`` in ``group``, reusing an existing dataset when it
+        already matches.
+
+        Backends whose API differs from :py:meth:`h5py.Group.require_dataset`
+        override this -- zarr 3 renamed it to ``require_array`` and changed
+        how compressors are specified -- so that all version handling stays
+        inside the backend rather than leaking into this shared code.
+        """
+        return group.require_dataset(key, **kwds)
 
     @classmethod
     def overwrite_dataset(
@@ -746,6 +1092,9 @@ class HierarchicalWriter:
             :py:meth:`h5py.Group.require_dataset` or
             :py:meth:`zarr.hierarchy.Group.require_dataset` method.
         """ % SHOW_PROGRESSBAR_DOC
+        # Whatever encoding this write ends up using, any bookkeeping from a
+        # previous write of the same key is now stale and must not survive.
+        cls._clear_ragged_state(group, key)
         if chunks is None:
             if is_dask_array(data):
                 # For lazy dataset, by default, we use the current dask chunking
@@ -761,8 +1110,15 @@ class HierarchicalWriter:
             data = data.astype(np.dtype("S"))
 
         if data.dtype != np.dtype("O"):
-            got_data = False
-            while not got_data:
+            # Retry exactly once: if the shape or dtype/etc of an existing
+            # dataset do not match, delete it and create a new one. A
+            # TypeError that survives the delete comes from the request
+            # itself, not from a conflicting dataset, and must propagate.
+            # This used to loop unbounded, relying on `del group[key]` raising
+            # KeyError to escape -- which zarr 3 does not do for a missing
+            # key, so the loop would spin forever there instead of reporting
+            # the error.
+            for last_attempt in (False, True):
                 try:
                     these_kwds = kwds.copy()
                     these_kwds.update(
@@ -776,15 +1132,43 @@ class HierarchicalWriter:
 
                     # If chunks is True, the `chunks` attribute of `dset` below
                     # contains the chunk shape guessed by h5py
-                    dset = group.require_dataset(key, **these_kwds)
-                    got_data = True
+                    dset = cls._require_dataset(group, key, **these_kwds)
+                    break
                 except TypeError:
-                    # if the shape or dtype/etc do not match,
-                    # we delete the old one and create new in the next loop run
-                    del group[key]
+                    if last_attempt:
+                        raise
+                    if key in group:
+                        del group[key]
 
         _logger.info(f"Chunks used for saving: {chunks}")
         if data.dtype == np.dtype("O"):
+            if is_dask_array(data) and cls._compute_lazy_ragged:
+                # Backends that cannot write the generic per-cell encoding
+                # (zspy under zarr 3) compute lazy ragged arrays so that they
+                # can take the CSR path below.
+                data = data.compute()
+            if not is_dask_array(data):
+                # Numeric ragged arrays with a uniform trailing shape (e.g.
+                # one (N_i, 2) array of vectors per navigation position) get a
+                # dense CSR (values + offsets) encoding instead. Lazy
+                # (dask-backed) ragged arrays keep using the generic per-cell
+                # encoding below unless the backend sets
+                # ``_compute_lazy_ragged``.
+                cells, trailing_shape, common_dtype = csr_cells(
+                    data, strings=cls._csr_strings
+                )
+                if cells is not None:
+                    cls._write_ragged_csr(
+                        group,
+                        data.shape,
+                        cells,
+                        key,
+                        trailing_shape,
+                        common_dtype,
+                        show_progressbar=show_progressbar,
+                        **kwds,
+                    )
+                    return
             if is_dask_array(data):
                 import dask.array as da
 
@@ -799,10 +1183,30 @@ class HierarchicalWriter:
             else:
                 new_data, shapes = flatten_data(data, is_hdf5=cls._is_hdf5)
 
-            dset = cls._get_object_dset(group, new_data, key, chunks, **kwds)
-            shape_dset = cls._get_object_dset(
-                group, shapes, f"_ragged_shapes_{key}", chunks, dtype=int, **kwds
-            )
+            # If the shape or dtype/etc of an existing dataset don't match,
+            # delete it and create a new one -- needed when the key previously
+            # held a CSR-encoded (dense) array, whose shape never matches the
+            # ragged one written here. Retry exactly once: a TypeError that
+            # survives the delete comes from the data itself, not from a
+            # conflicting dataset, and must propagate rather than spin.
+            for last_attempt in (False, True):
+                try:
+                    dset = cls._get_object_dset(group, new_data, key, chunks, **kwds)
+                    shape_dset = cls._get_object_dset(
+                        group,
+                        shapes,
+                        f"_ragged_shapes_{key}",
+                        chunks,
+                        dtype=int,
+                        **kwds,
+                    )
+                    break
+                except TypeError:
+                    if last_attempt:
+                        raise
+                    for key_ in (key, f"_ragged_shapes_{key}"):
+                        if key_ in group:
+                            del group[key_]
 
             cls._store_data(
                 (new_data, shapes),
@@ -872,8 +1276,9 @@ class HierarchicalWriter:
         if signal["models"]:
             model_group = self.file.require_group("Analysis/models")
             self.dict2group(signal["models"], model_group, **kwds)
-            for model in model_group.values():
-                model.attrs["_signal"] = group.name
+            # Groups of zarr 3 have no ``values()``; index by key instead.
+            for model_key in model_group.keys():
+                model_group[model_key].attrs["_signal"] = group.name
 
     def dict2group(self, dictionary, group, **kwds):
         "Recursive writer of dicts and signals"
@@ -913,7 +1318,7 @@ class HierarchicalWriter:
 
             else:
                 try:
-                    group.attrs[key] = value
+                    group.attrs[key] = self._prepare_attr(value)
                 except Exception:
                     _logger.exception(
                         "The writer could not write the following "
@@ -941,11 +1346,11 @@ class HierarchicalWriter:
         elif np.issubdtype(tmp.dtype, np.dtype("U")):
             if _type + key in group:
                 del group[_type + key]
-            group.create_dataset(
-                _type + key, shape=tmp.shape, **self._unicode_kwds, **kwds
+            self._create_dataset(
+                group, _type + key, shape=tmp.shape, **self._unicode_kwds, **kwds
             )
             group[_type + key][:] = tmp[:]
         else:
             if _type + key in group:
                 del group[_type + key]
-            group.create_dataset(_type + key, data=tmp, **kwds)
+            self._create_dataset(group, _type + key, data=tmp, **kwds)

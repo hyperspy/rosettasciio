@@ -111,6 +111,96 @@ class TestZspy:
         d = f["Experiments/__unnamed__/data"]
         assert d.compressor == comp
 
+    def test_ragged_vectors_use_csr_encoding(self, tmp_path):
+        # A numeric ragged array with a uniform trailing shape (e.g. one
+        # (N_i, 2) array of vectors per position) must be written with the
+        # dense CSR (values + offsets) encoding, not the generic per-cell
+        # object-dtype encoding -- see ZARR_V3_PLAN.md "Phase 3b".
+        filename = tmp_path / "testfile.zspy"
+        rng = np.random.default_rng(0)
+        data = np.empty((4, 3), dtype=object)
+        for ind in np.ndindex(data.shape):
+            data[ind] = rng.random((rng.integers(0, 5), 2)).astype(np.float32)
+
+        hs.signals.BaseSignal(data, ragged=True).save(filename)
+
+        f = zarr.open(filename.__str__(), mode="r")
+        d = f["Experiments/__unnamed__/data"]
+        assert d.dtype != object
+        assert d.attrs["_ragged_encoding"] == "csr"
+        assert d.attrs["_ragged_nav_shape"] == [4, 3]
+        assert "_ragged_offsets_data" in f["Experiments/__unnamed__"]
+        assert "_ragged_shapes_data" not in f["Experiments/__unnamed__"]
+
+    @pytest.mark.parametrize(
+        "cells",
+        [
+            [np.array(["a", "bb"]), np.array(["ünïcode ✓", ""]), np.array([], "U1")],
+            [["a", "bb"], ["c"], ["d", "e", "f"]],
+            [
+                np.array([["a", "b"]]),
+                np.array([["c", "d"], ["e", "ffff"]]),
+                np.empty((0, 2), "U1"),
+            ],
+            ["a", "bbb", ""],
+        ],
+        ids=["arrays", "lists", "2d", "single"],
+    )
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_ragged_strings_use_csr_encoding(self, tmp_path, cells, lazy):
+        # Ragged strings are stored as CSR with a vlen-utf8 `values` array, a
+        # codec both zarr 2 and zarr 3 read (zarr 3 has no MsgPack type).
+        filename = tmp_path / "strings.zspy"
+        data = np.empty((3,), dtype=object)
+        for i, cell in enumerate(cells):
+            data[i] = cell
+        hs.signals.BaseSignal(data, ragged=True).save(filename)
+
+        f = zarr.open(filename.__str__(), mode="r")
+        d = f["Experiments/__unnamed__/data"]
+        assert d.attrs["_ragged_encoding"] == "csr"
+        assert [c.codec_id for c in d.filters] == ["vlen-utf8"]
+        assert "_ragged_shapes_data" not in f["Experiments/__unnamed__"]
+        assert d.attrs.get("_ragged_scalar_cells", False) is isinstance(cells[0], str)
+
+        s2 = hs.load(filename, lazy=lazy)
+        out = s2.data.compute() if lazy else s2.data
+        for i, cell in enumerate(cells):
+            if isinstance(cell, str):
+                assert isinstance(out[i], str)
+                assert out[i] == cell
+            else:
+                # Unicode again, whichever string dtype zarr returned.
+                assert out[i].dtype.kind == "U"
+                np.testing.assert_array_equal(out[i], np.asarray(cell))
+
+    @pytest.mark.parametrize("heterogeneous", ["shape", "dtype"])
+    def test_ragged_heterogeneous_uses_generic_encoding(self, tmp_path, heterogeneous):
+        # Ragged data that doesn't fit the CSR encoding's "uniform trailing
+        # shape, single dtype" requirement must fall back to the generic
+        # object-dtype/shapes-sidecar mechanism. Mixed dtypes matter in
+        # particular: CSR concatenates all cells into one buffer, which would
+        # silently coerce them to a common dtype if the predicate accepted it.
+        filename = tmp_path / "testfile.zspy"
+        rng = np.random.default_rng(0)
+        data = np.empty((5,), dtype=object)
+        for index in np.ndindex(data.shape):
+            i = index[0]
+            if heterogeneous == "shape":
+                data[index] = rng.random((i + 1, 2 + (i % 2)))
+            else:
+                dtype = np.int32 if i % 2 else np.float64
+                data[index] = rng.random((i + 1, 2)).astype(dtype)
+
+        hs.signals.BaseSignal(data, ragged=True).save(filename)
+
+        f = zarr.open(filename.__str__(), mode="r")
+        d = f["Experiments/__unnamed__/data"]
+        assert d.dtype == object
+        assert "_ragged_encoding" not in d.attrs
+        assert "_ragged_shapes_data" in f["Experiments/__unnamed__"]
+        assert "_ragged_offsets_data" not in f["Experiments/__unnamed__"]
+
     @pytest.mark.parametrize("compressor", (None, "default", "blosc"))
     def test_compression(self, compressor, tmp_path):
         if compressor == "blosc":

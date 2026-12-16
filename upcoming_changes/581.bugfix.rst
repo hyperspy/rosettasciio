@@ -1,0 +1,1 @@
+Fix reading Quantum Detectors MIB files with a ``pathlib.Path`` in ``file_reader`` and ``load_mib_data``.

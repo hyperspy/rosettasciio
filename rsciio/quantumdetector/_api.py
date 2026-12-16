@@ -40,7 +40,7 @@ from rsciio.utils._deprecated import distributed_keyword_deprecation
 _logger = logging.getLogger(__name__)
 
 
-_PATH_DOCSTRING = """path : str or bytes
+_PATH_DOCSTRING = """path : str, pathlib.Path or bytes
             The path to the ``mib`` file, otherwise the memory buffer
             of the ``mib`` file. Lazy loading is not supported with memory
             buffer.
@@ -122,6 +122,9 @@ class MIBProperties:
         %s
         """
 
+        if isinstance(path, Path):
+            path = str(path)
+
         # read the first header from the start of the file or buffer
         if isinstance(path, str):
             try:
@@ -141,7 +144,7 @@ class MIBProperties:
             except BaseException:  # pragma: no cover
                 raise RuntimeError("Buffer does not contain MIB header.")
         else:  # pragma: no cover
-            raise TypeError("`path` must be a str or a buffer.")
+            raise TypeError("`path` must be a str, pathlib.Path or a buffer.")
 
         # read detector size
         self.merlin_size = (int(head[5]), int(head[4]))
@@ -336,7 +339,7 @@ def load_mib_data(
         data = buffer["data"]
 
     else:  # pragma: no cover
-        raise TypeError("`path` must be a str or a buffer.")
+        raise TypeError("`path` must be a str, pathlib.Path or a buffer.")
 
     if return_headers:
         return data, headers

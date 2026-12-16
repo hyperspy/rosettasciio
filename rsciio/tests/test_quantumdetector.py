@@ -27,6 +27,7 @@ import pytest
 from dask.array.core import normalize_chunks
 
 from rsciio.exceptions import VisibleDeprecationWarning
+from rsciio.quantumdetector import file_reader
 from rsciio.quantumdetector._api import (
     MIBProperties,
     load_mib_data,
@@ -270,6 +271,18 @@ def test_first_last_frame_8_nav_shape_None():
     assert s.axes_manager.signal_shape == (256, 256)
     assert s.axes_manager.navigation_shape == (8,)
     assert s.data.shape == (8, 256, 256)
+
+
+@pytest.mark.parametrize("lazy", (True, False))
+def test_file_reader_path(lazy):
+    fname = TEST_DATA_DIR_UNZIPPED / "001_4x2_6bit.mib"
+    expected = file_reader(str(fname))[0]
+    result = file_reader(fname, lazy=lazy)[0]
+
+    data = result["data"].compute() if lazy else result["data"]
+    np.testing.assert_array_equal(data, expected["data"])
+    assert result["metadata"] == expected["metadata"]
+    assert result["original_metadata"] == expected["original_metadata"]
 
 
 @pytest.mark.parametrize("return_mmap", (True, False))

@@ -549,12 +549,12 @@ def file_reader(
             frame_per_trigger = int(hdr["Frames per Trigger (Number)"])
             frames_number = int(hdr["Frames in Acquisition (Number)"])
         else:
-            _, headers = load_mib_data(filename, return_headers=True)
+            _, headers = load_mib_data(filename, return_headers=True, mmap_mode="r")
             frames_number = len(headers)
 
         if frame_per_trigger == 1:
             if headers is None:
-                _, headers = load_mib_data(filename, return_headers=True)
+                _, headers = load_mib_data(filename, return_headers=True, mmap_mode="r")
             # Use parse_timestamps to find the number of frame per line
             # we will get a difference of timestamps at the beginning of each line
             with warnings.catch_warnings():

@@ -1,0 +1,3 @@
+Fixed a memory-allocation failure when loading large Quantum Detector MIB files
+without an accompanying ``.hdr`` file by using read-only memory maps during
+header discovery.

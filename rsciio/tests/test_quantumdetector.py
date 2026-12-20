@@ -217,6 +217,25 @@ def test_no_hdr():
     assert s.axes_manager.navigation_shape == (4, 2)
 
 
+def test_no_hdr_mmap_mode(tmp_path, monkeypatch):
+    fname = tmp_path / "no_hdr.mib"
+    shutil.copyfile(TEST_DATA_DIR_UNZIPPED / "001_4x2_6bit.mib", fname)
+    memmap_modes = []
+    original_memmap = np.memmap
+
+    def memmap_spy(*args, **kwargs):
+        memmap_modes.append(kwargs["mode"])
+        return original_memmap(*args, **kwargs)
+
+    monkeypatch.setattr(np, "memmap", memmap_spy)
+
+    s = hs.load(fname, lazy=True)
+
+    # The first mapping is for header discovery; Dask may add later mappings.
+    assert memmap_modes and memmap_modes[0] == "r"
+    assert s.axes_manager.navigation_shape == (4, 2)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     (

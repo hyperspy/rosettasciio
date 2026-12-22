@@ -122,6 +122,23 @@ class _RawStoreV3:
         except KeyError:
             return default
 
+    def get_many(self, keys):
+        """The bytes of ``keys``, ``None`` for a missing key, in one round trip."""
+        import asyncio
+
+        from zarr.core.buffer import default_buffer_prototype
+        from zarr.core.sync import sync
+
+        prototype = default_buffer_prototype()
+
+        async def _get_all():
+            await self._ensure_open()
+            return await asyncio.gather(
+                *(self._store.get(key, prototype=prototype) for key in keys)
+            )
+
+        return [None if buf is None else buf.to_bytes() for buf in sync(_get_all())]
+
 
 class _RawStoreV2:
     def __init__(self, store):
@@ -138,6 +155,10 @@ class _RawStoreV2:
             return self._store[key]
         except KeyError:
             return default
+
+    def get_many(self, keys):
+        """The bytes of ``keys``, ``None`` for a missing key."""
+        return [self.get(key) for key in keys]
 
 
 def raw_store(store):

@@ -616,7 +616,10 @@ class HierarchicalReader:
         else:
             if is_dask_array(data):
                 data = data.compute()
-            data = np.asanyarray(data)
+            if not hasattr(data, "__cuda_array_interface__"):
+                # A device array, such as zspy's `gpu=True` gives, stays on the
+                # device.
+                data = np.asanyarray(data)
             exp["attributes"]["_lazy"] = False
         exp["data"] = data
         axes = []

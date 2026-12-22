@@ -55,6 +55,7 @@ from rsciio.zspy._compat import (
     open_read_store,
     raw_store,
 )
+from rsciio.zspy._gpu import GpuChunkArray, gpu_dask_array, import_cupy
 
 _logger = logging.getLogger(__name__)
 
@@ -88,11 +89,47 @@ _logger = logging.getLogger(__name__)
 
 class ZspyReader(HierarchicalReader):
     _file_type = "zspy"
+    # Set per read by `__init__` and `read`; class defaults keep a reader
+    # made without them reading on the host.
+    _gpu = False
+    _gpu_chunks = "auto"
+    _lazy = False
 
-    def __init__(self, file):
+    def __init__(self, file, gpu=False, chunks="auto"):
         super().__init__(file)
         self.Dataset = (zarr.Array, LegacyObjectArray)
         self.Group = (zarr.Group, LegacyAwareGroup)
+        self._gpu = gpu
+        self._gpu_chunks = chunks
+        self._lazy = False
+
+    def read(self, lazy):
+        self._lazy = lazy
+        return super().read(lazy)
+
+    def _read_array(self, group, dataset_key):
+        # With `gpu=True`, the data of each signal in `Experiments` is decoded
+        # on the GPU. Signals stored in metadata, such as navigators, and
+        # ragged data stay on the host.
+        if self._gpu and dataset_key == "data" and _is_experiment(group):
+            data = group[dataset_key]
+            if (
+                isinstance(data, zarr.Array)
+                and data.dtype.kind in "biufc"
+                and "_ragged_encoding" not in data.attrs
+                and f"_ragged_shapes_{dataset_key}" not in group
+            ):
+                array = GpuChunkArray.from_zarr(data)
+                if self._lazy:
+                    return gpu_dask_array(array, self._gpu_chunks)
+                return array[...]
+        return super()._read_array(group, dataset_key)
+
+
+def _is_experiment(group):
+    """Whether ``group`` is a signal directly in ``Experiments``."""
+    parts = str(getattr(group, "path", "")).strip("/").split("/")
+    return len(parts) >= 2 and parts[-2] == "Experiments"
 
 
 class ZspyWriter(HierarchicalWriter):
@@ -994,7 +1031,7 @@ def _validate_zspy_codecs(store, path=None):
     }
 
 
-def file_reader(filename, lazy=False, **kwds):
+def file_reader(filename, lazy=False, gpu=False, chunks="auto", **kwds):
     """
     Read data from zspy files saved with the HyperSpy zarr format
     specification.
@@ -1003,11 +1040,26 @@ def file_reader(filename, lazy=False, **kwds):
     ----------
     %s
     %s
+    gpu : bool, default=False
+        Return the data as a CuPy array, or with ``lazy=True`` as a dask array
+        of CuPy blocks, decoding the chunks on the GPU. Needs CuPy and a CUDA
+        device. Chunks compressed with a codec that has a ``decode_gpu``
+        method, such as the rANS codec of ``de-codecs``, are decoded on the
+        GPU, a whole block at a time; other chunks are decoded on the host and
+        copied to the GPU. Signals in the metadata, such as navigators, and
+        ragged data stay NumPy arrays.
+    chunks : tuple, int, dict or str, default="auto"
+        The chunks of the dask array with ``gpu=True`` and ``lazy=True``,
+        rounded to whole zarr chunks; ignored otherwise. Each block is decoded
+        with one GPU call, so larger blocks mean fewer, larger decodes.
+        ``"auto"`` uses dask's ``array.chunk-size`` setting.
     **kwds : dict, optional
         Pass keyword arguments to the :py:func:`zarr.convenience.open` function.
 
     %s
     """
+    if gpu:
+        import_cupy()
     # check that this is a not zarr store before checking if it is a zip file
     owns_zip_store = False
     if not isinstance(filename, STORE_TYPES) and zipfile.is_zipfile(filename):
@@ -1031,7 +1083,7 @@ def file_reader(filename, lazy=False, **kwds):
         store = _normalize_zspy_store(filename, kwds["mode"], storage_options)
         legacy = _validate_zspy_codecs(store, kwds.get("path"))
         f = _open_zspy_group(store, legacy, **kwds)
-        to_return = ZspyReader(f).read(lazy=lazy)
+        to_return = ZspyReader(f, gpu=gpu, chunks=chunks).read(lazy=lazy)
         completed = True
     except Exception:
         _logger.error(

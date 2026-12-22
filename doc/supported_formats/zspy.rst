@@ -76,26 +76,30 @@ type when loading the file:
 Reading into GPU memory
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-With `CuPy <https://cupy.dev>`_ and a CUDA device, ``gpu=True`` returns the
+With `CuPy <https://cupy.dev>`_ and a CUDA device, ``device="cuda"`` returns the
 data as a CuPy array, or with ``lazy=True`` as a dask array of CuPy blocks:
 
 .. code-block:: python
 
-    >>> s = hs.load('scan.zspy', gpu=True)              # cupy.ndarray
-    >>> s = hs.load('scan.zspy', lazy=True, gpu=True)   # dask array of CuPy blocks
-    >>> s = hs.load('scan.zspy', lazy=True, gpu=True, chunks=(32, 32, -1, -1))
+    >>> s = hs.load('scan.zspy', device="cuda")            # cupy.ndarray
+    >>> s = hs.load('scan.zspy', lazy=True, device="cuda") # dask array of CuPy blocks
+    >>> s = hs.load('scan.zspy', lazy=True, device="cuda", chunks=(32, 32, -1, -1))
 
 The chunks are read from the file still compressed. A codec that can decode on
-the GPU, such as the rANS codec (``org.decodecs.rans``) of the ``de-codecs``
+the GPU, such as the rANS codec (``org.decodecs.rans``) of the ``decodecs``
 package, which Direct Electron cameras use, decodes every chunk of a dask
 block with one call, so the decompressed data is only ever in GPU memory.
 Chunks compressed with other codecs are decoded on the CPU and copied to the
 GPU. Signals stored in the metadata, such as navigators, and ragged data stay
 NumPy arrays.
 
-A codec decodes on the GPU by implementing ``decode_gpu(buffers)``: given the
-encoded chunks, it returns a ``cupy.uint8`` array of shape
-``(len(buffers), chunk_bytes)`` holding the decoded bytes, one row per chunk.
+Single-file (zip) ``.zspy`` archives are memory-mapped, so chunks are read
+without a copy before they are decoded.
+
+A codec decodes on the GPU by implementing ``decode_device(buffers, device)``:
+given the encoded chunks, it returns a ``uint8`` array of shape
+``(len(buffers), chunk_bytes)`` on the device that supports DLPack, holding the
+decoded bytes, one row per chunk.
 
 API functions
 ^^^^^^^^^^^^^

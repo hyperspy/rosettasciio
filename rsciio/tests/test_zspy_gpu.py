@@ -16,7 +16,7 @@
 # You should have received a copy of the GNU General Public License
 # along with RosettaSciIO. If not, see <https://www.gnu.org/licenses/#GPL>.
 
-"""Reading zspy data into device arrays (``gpu=True``).
+"""Reading zspy data into device arrays (``device="cuda"``).
 
 Most tests stand NumPy in for CuPy, so the chunk reading, decoding and
 assembly run without a GPU. The last tests need CuPy, ``de-codecs`` and a
@@ -35,12 +35,12 @@ from rsciio.zspy._gpu import GpuChunkArray, gpu_dask_array  # noqa: E402
 
 
 class _GpuZlib(numcodecs.Zlib):
-    """Zlib with a batch ``decode_gpu``, standing in for a GPU codec."""
+    """Zlib with a batch ``decode_device``, standing in for a GPU codec."""
 
     codec_id = "rsciio-test.gpu-zlib"
     batches = []
 
-    def decode_gpu(self, buffers):
+    def decode_device(self, buffers, device):
         _GpuZlib.batches.append(len(buffers))
         return np.stack(
             [np.frombuffer(self.decode(buffer), dtype=np.uint8) for buffer in buffers]
@@ -91,7 +91,7 @@ def _frames(shape=(3, 4, 8, 6), dtype=np.uint16):
 
 def test_one_frame_per_chunk_decodes_a_block_in_one_call(tmp_path):
     # The DE camera layout: one chunk per frame. The whole selection is
-    # decoded with one decode_gpu call, and needs no reassembly.
+    # decoded with one decode_device call, and needs no reassembly.
     data = _frames()
     _create(tmp_path / "a.zarr", data, (1, 1, 8, 6), _GpuZlib())
     array = GpuChunkArray.from_zarr(_open(tmp_path / "a.zarr"), xp=np)
@@ -231,7 +231,7 @@ def test_file_reader_gpu(tmp_path, numpy_as_cupy, lazy, store_type):
     filename = tmp_path / "test.zspy"
     s.save(filename, store_type=store_type, chunks=(1, 1, 8, 6))
 
-    signal = file_reader(filename, lazy=lazy, gpu=True, chunks=(2, -1, -1, -1))[0]
+    signal = file_reader(filename, lazy=lazy, device="cuda", chunks=(2, -1, -1, -1))[0]
     out = signal["data"]
     if lazy:
         assert out.chunks == ((2, 2), (3,), (8,), (6,))
@@ -244,6 +244,33 @@ def test_file_reader_gpu(tmp_path, numpy_as_cupy, lazy, store_type):
     np.testing.assert_array_equal(np.asarray(navigator), data.sum(axis=(2, 3)))
 
 
+def test_zip_store_is_memory_mapped(tmp_path, numpy_as_cupy, monkeypatch):
+    # Single-file archives skip zarr's zip store: chunks are slices of a memory map.
+    from rsciio.zspy import file_reader
+
+    data = _frames((2, 2, 8, 6))
+    filename = tmp_path / "test.zspy"
+    hs.signals.Signal2D(data).save(filename, store_type="zip", chunks=(1, 1, 8, 6))
+    seen = []
+    real = _gpu.MappedZip.get_many
+
+    def spy(self, keys):
+        values = real(self, keys)
+        seen.extend(type(v) for v in values)
+        return values
+
+    monkeypatch.setattr(_gpu.MappedZip, "get_many", spy)
+    np.testing.assert_array_equal(file_reader(filename, device="cuda")[0]["data"], data)
+    assert seen and all(t is memoryview for t in seen)
+
+
+def test_bad_device_raises(tmp_path):
+    from rsciio.zspy import file_reader
+
+    with pytest.raises(ValueError, match="device must be"):
+        file_reader(tmp_path / "missing.zspy", device="tpu")
+
+
 def test_file_reader_gpu_keeps_ragged_on_host(tmp_path, numpy_as_cupy):
     from rsciio.zspy import file_reader
 
@@ -252,7 +279,7 @@ def test_file_reader_gpu_keeps_ragged_on_host(tmp_path, numpy_as_cupy):
         ragged[i] = np.arange(i + 1, dtype=float).reshape(-1, 1).repeat(2, axis=1)
     filename = tmp_path / "test.zspy"
     hs.signals.BaseSignal(ragged, ragged=True).save(filename)
-    out = file_reader(filename, gpu=True)[0]["data"]
+    out = file_reader(filename, device="cuda")[0]["data"]
     assert numpy_as_cupy == []
     for i in range(3):
         np.testing.assert_array_equal(out[i], ragged[i])
@@ -272,7 +299,7 @@ def test_gpu_without_cupy_raises(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", no_cupy)
     with pytest.raises(ImportError, match="needs CuPy"):
-        file_reader(tmp_path / "missing.zspy", gpu=True)
+        file_reader(tmp_path / "missing.zspy", device="cuda")
 
 
 # Real GPU decoding of rANS data, with CuPy, de-codecs and a CUDA device.
@@ -298,7 +325,7 @@ def test_rans_zspy_decodes_into_cupy(tmp_path, lazy):
     filename = tmp_path / "test.zspy"
     save_zspy(filename, data)
 
-    s = hs.load(filename, lazy=lazy, gpu=True)
+    s = hs.load(filename, lazy=lazy, device="cuda")
     if lazy:
         assert isinstance(s.data._meta, cupy.ndarray)
         out = s.data.compute()

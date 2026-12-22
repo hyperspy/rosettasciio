@@ -16,15 +16,19 @@
 # You should have received a copy of the GNU General Public License
 # along with RosettaSciIO. If not, see <https://www.gnu.org/licenses/#GPL>.
 
-"""Read zspy data into CuPy arrays, decoding the chunks on the GPU.
+"""Read zspy data into device arrays, decoding the chunks on the GPU.
 
 The chunks are read from the store as encoded bytes, bypassing zarr's own
-decoding, which only produces host arrays. A codec that has a
-``decode_gpu(buffers)`` method decodes all the chunks of a block with one
-call and returns them on the device: a ``uint8`` array of shape
-``(len(buffers), chunk_bytes)``. The rANS codec of the ``de-codecs``
-package (``org.decodecs.rans``) is one. Any other codec is decoded on the host and
-the result copied to the device, so ``gpu=True`` reads every zspy file.
+decoding, which only produces host arrays and decodes one chunk at a time. A
+codec that has a ``decode_device(buffers, device)`` method decodes all the
+chunks of a block with one call and returns them on the device: a ``uint8``
+array of shape ``(len(buffers), chunk_bytes)`` that supports DLPack. The rANS
+codec of the ``decodecs`` package (``org.decodecs.rans``) is one. Any other
+codec is decoded on the host and the result copied to the device, so
+``device="cuda"`` reads every zspy file.
+
+Zip archives (single-file ``.zspy``) are memory-mapped and their stored
+entries sliced, so a chunk isn't copied before it is decoded.
 
 The chunks are always described by the zarr format 2 ``.zarray`` metadata,
 which rsciio writes under zarr 2 and zarr 3 alike, so this works the same
@@ -34,13 +38,29 @@ with either zarr installed.
 import itertools
 import json
 import math
+import mmap
+import os
+import struct
 import uuid
+import zipfile
 
 import numcodecs
 import numpy as np
 from numcodecs.compat import ensure_contiguous_ndarray
 
 from rsciio.zspy._compat import raw_store
+
+DEVICES = (None, "cpu", "cuda")
+
+
+def check_device(device):
+    """Validate ``device`` and return it, ``None`` for the host."""
+    if device not in DEVICES:
+        raise ValueError(
+            f"device must be None, 'cpu' or 'cuda', not {device!r}. Apple GPUs "
+            "('mps') are planned."
+        )
+    return None if device == "cpu" else device
 
 
 def import_cupy():
@@ -49,10 +69,59 @@ def import_cupy():
         import cupy
     except ImportError as error:
         raise ImportError(
-            "Reading zspy data with `gpu=True` needs CuPy: see "
+            "Reading zspy data with `device='cuda'` needs CuPy: see "
             "https://docs.cupy.dev/en/stable/install.html"
         ) from error
     return cupy
+
+
+class MappedZip:
+    """Bytes-level view of a zip archive: stored entries are slices of one
+    memory map of the file, so reading a chunk copies nothing. Compressed
+    entries are read normally."""
+
+    def __init__(self, path):
+        self._zip = zipfile.ZipFile(path)
+        self._infos = {info.filename: info for info in self._zip.infolist()}
+        self._file = open(path, "rb")
+        self._map = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        self._starts = {}
+
+    def get(self, key, default=None):
+        info = self._infos.get(key)
+        if info is None:
+            return default
+        if info.compress_type != zipfile.ZIP_STORED:
+            return self._zip.read(info)
+        start = self._starts.get(key)
+        if start is None:
+            header = self._map[info.header_offset : info.header_offset + 30]
+            if header[:4] != b"PK\x03\x04":
+                raise ValueError(f"Bad zip local header for {key!r}.")
+            name_n, extra_n = struct.unpack_from("<HH", header, 26)
+            start = self._starts[key] = info.header_offset + 30 + name_n + extra_n
+        return memoryview(self._map)[start : start + info.file_size]
+
+    def __getitem__(self, key):
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
+    def get_many(self, keys):
+        return [self.get(key) for key in keys]
+
+
+def _zip_path(store):
+    """The file of a read-only zarr zip store, or ``None`` for other stores."""
+    zip_store = getattr(__import__("zarr").storage, "ZipStore", None)
+    if zip_store is None or not isinstance(store, zip_store):
+        return None
+    path = getattr(store, "path", None)
+    mode = getattr(store, "mode", "r")
+    if path is None or mode != "r" or not os.path.isfile(os.fspath(path)):
+        return None
+    return os.fspath(path)
 
 
 def _fill_value(value, dtype):
@@ -82,10 +151,11 @@ class GpuChunkArray:
         The array module of the result. Defaults to CuPy.
     """
 
-    def __init__(self, raw, path, xp=None):
+    def __init__(self, raw, path, xp=None, device="cuda"):
         self._raw = raw
+        self._device = device
         self._prefix = f"{path.strip('/')}/" if path.strip("/") else ""
-        metadata = json.loads(raw[f"{self._prefix}.zarray"])
+        metadata = json.loads(bytes(raw[f"{self._prefix}.zarray"]))
         if metadata.get("zarr_format", 2) != 2:
             raise ValueError("GPU reading needs zarr format 2 array metadata.")
         self.dtype = np.dtype(metadata["dtype"])
@@ -106,10 +176,12 @@ class GpuChunkArray:
         self._xp = xp if xp is not None else import_cupy()
 
     @classmethod
-    def from_zarr(cls, array, xp=None):
+    def from_zarr(cls, array, xp=None, device="cuda"):
         """The view of a :class:`zarr.Array` (zarr 2 or zarr 3)."""
         store = getattr(array, "chunk_store", None) or array.store
-        return cls(raw_store(store), array.path, xp=xp)
+        zip_path = _zip_path(store)
+        raw = MappedZip(zip_path) if zip_path else raw_store(store)
+        return cls(raw, array.path, xp=xp, device=device)
 
     @property
     def meta(self):
@@ -208,8 +280,8 @@ class GpuChunkArray:
         n = len(buffers)
         if n == 0:
             flat = xp.empty((0, self._chunk_bytes), dtype=np.uint8)
-        elif not self._filters and hasattr(self._codec, "decode_gpu"):
-            flat = self._codec.decode_gpu(buffers)
+        elif not self._filters and hasattr(self._codec, "decode_device"):
+            flat = xp.from_dlpack(self._codec.decode_device(buffers, self._device))
         else:
             host = np.empty((n, self._chunk_bytes), dtype=np.uint8)
             for row, buffer in zip(host, buffers):

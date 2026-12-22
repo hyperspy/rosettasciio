@@ -132,9 +132,14 @@ towncrier_draft_working_directory = ".."
 
 # -- Options for sphinx_llm.txt extension (LLM-friendly documentation) ---
 # Documentation for LLMs and agents: https://github.com/NVIDIA/sphinx-llm
-# The canonical URL of the published documentation; used to generate
-# absolute links in llms.txt and in the markdown pages
-markdown_http_base = "https://hyperspy.org/rosettasciio/"
+# Keep links relative so that PR previews and versioned documentation remain
+# self-contained. Set this to a canonical URL for deployments requiring
+# absolute links.
+markdown_http_base = ""
+
+# Preserve the targets used by Sphinx-generated links in the Markdown output.
+markdown_anchor_signatures = True
+markdown_anchor_sections = True
 
 llms_txt_description = (
     "Reading and writing scientific file formats: RosettaSciIO provides easy "

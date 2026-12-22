@@ -1005,6 +1005,69 @@ def test_save_ragged_array_csr_lazy_read(tmp_path, file):
         np.testing.assert_allclose(data[ind], computed[ind])
 
 
+def _signal_with_ragged_text_markers():
+    # Texts markers whose offsets (numeric) and texts (non-ASCII unicode)
+    # both vary in length with the navigation index.
+    nav_shape = (2, 3)
+    words = ["α", "bb", "µm", "dddd", "e"]
+    offsets = np.empty(nav_shape, dtype=object)
+    texts = np.empty(nav_shape, dtype=object)
+    for n, ind in enumerate(np.ndindex(nav_shape)):
+        k = n % 3 + 1
+        offsets[ind] = np.full((k, 2), n, dtype=float)
+        texts[ind] = np.array(words[n % 4 : n % 4 + k])
+    # HyperSpy matches marker arrays to `navigation_shape`, the reverse of
+    # the data's navigation dimensions.
+    s = hs.signals.Signal1D(np.arange(3 * 2 * 4, dtype=float).reshape(3, 2, 4))
+    s.metadata.General.title = "ragged"
+    s.metadata.set_item(
+        "Markers.Texts", hs.plot.markers.Texts(offsets=offsets, texts=texts)
+    )
+    return s, offsets, texts
+
+
+_ragged_files = [("test.hspy", {})]
+if importlib.util.find_spec("zarr") is not None:
+    _ragged_files += [
+        ("test.zspy", {"store_type": "local"}),
+        ("test.zspy", {"store_type": "zip"}),
+    ]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize(
+    "file, kwds", _ragged_files, ids=[f + str(k) for f, k in _ragged_files]
+)
+def test_save_load_ragged_text_markers(tmp_path, file, kwds, lazy):
+    s, offsets, texts = _signal_with_ragged_text_markers()
+    filename = tmp_path / file
+    s.save(filename, **kwds)
+
+    s2 = hs.load(filename, lazy=lazy)
+    if lazy:
+        # Marker kwargs stay lazy: HyperSpy computes them per position.
+        assert isinstance(s2.metadata.Markers.Texts.kwargs["texts"], da.Array)
+        s2.compute()
+    np.testing.assert_array_equal(s2.data, s.data)
+    m = s2.metadata.Markers.Texts
+    out_offsets, out_texts = da.compute(m.kwargs["offsets"], m.kwargs["texts"])
+    for ind in np.ndindex(2, 3):
+        np.testing.assert_array_equal(out_offsets[ind], offsets[ind])
+        # Compare strictly: numpy's == on string arrays would also pass for
+        # bytes or a single concatenated string.
+        assert out_texts[ind].dtype.kind == "U"
+        assert out_texts[ind].tolist() == texts[ind].tolist()
+
+    # Saving the loaded signal again must give the same result.
+    filename2 = tmp_path / ("again_" + file)
+    s2.save(filename2, **kwds)
+    s3 = hs.load(filename2)
+    for ind in np.ndindex(2, 3):
+        out = s3.metadata.Markers.Texts.kwargs["texts"][ind]
+        assert out.dtype.kind == "U"
+        assert out.tolist() == texts[ind].tolist()
+
+
 @zspy_marker
 def test_save_ragged_array_csr_all_empty(tmp_path, file):
     # Every cell has zero vectors (N_total == 0 across the whole array) --
@@ -1183,6 +1246,66 @@ def test_csr_cells_detection(cells, fits):
         assert len(collected) == len(cells)
         assert trailing_shape == np.asarray(cells[0]).shape[1:]
         assert dtype == np.asarray(cells[0]).dtype
+
+
+@pytest.mark.parametrize(
+    ("cells", "fits"),
+    [
+        ([np.array(["a", "bb"]), np.array(["ccc"])], True),  # widths differ
+        ([["a", "bb"], ["c"]], True),  # lists of strings
+        ([np.array([["a", "b"]]), np.array([["c", "d"], ["e", "f"]])], True),
+        ([np.str_("a"), np.str_("bb")], True),  # single strings
+        ([np.array(["a"]), np.array([["b"]])], False),  # ndim differs
+        ([np.array(["a"]), np.arange(2.0)], False),  # strings and numbers
+        ([np.array(["a"]), np.str_("b")], False),  # array and single string
+        ([np.array(["a"], dtype=object), np.array(["b"], dtype=object)], False),
+    ],
+)
+def test_csr_cells_detection_strings(cells, fits):
+    # Strings only fit when the backend asks for them (zspy); they are
+    # returned with the generic unicode dtype, whatever their widths.
+    from rsciio._hierarchical import csr_cells
+
+    data = np.empty((len(cells),), dtype=object)
+    for i, cell in enumerate(cells):
+        data[i] = cell
+
+    assert csr_cells(data)[0] is None
+    collected, trailing_shape, dtype = csr_cells(data, strings=True)
+    assert (collected is not None) is fits
+    if fits:
+        assert dtype == np.dtype("U")
+        assert trailing_shape == np.asarray(cells[0]).shape[1:]
+
+
+def test_ragged_strings_hspy_keep_generic_encoding(tmp_path):
+    # The CSR string encoding is zspy only: hspy files are unchanged.
+    import h5py
+
+    data = np.empty((2,), dtype=object)
+    data[0] = np.array(["a", "bb"])
+    data[1] = np.array(["c"])
+    fname = tmp_path / "strings.hspy"
+    hs.signals.BaseSignal(data, ragged=True).save(fname)
+    with h5py.File(fname, "r") as f:
+        group = f["Experiments/__unnamed__"]
+        assert "_ragged_encoding" not in group["data"].attrs
+        assert "_ragged_shapes_data" in group
+
+
+@zspy_marker
+@pytest.mark.parametrize("trailing", [(0,), (2, 0)])
+def test_save_ragged_empty_trailing_dimension(tmp_path, file, trailing):
+    # Cells with a zero-length trailing dimension give an empty CSR buffer
+    # such as (5, 0), which must not get an explicit (zero) chunk shape.
+    data = np.empty((2,), dtype=object)
+    data[0] = np.zeros((2,) + trailing)
+    data[1] = np.zeros((3,) + trailing)
+    fname = tmp_path / file
+    hs.signals.BaseSignal(data, ragged=True).save(fname)
+    s2 = hs.load(fname)
+    for i in range(2):
+        np.testing.assert_array_equal(s2.data[i], data[i])
 
 
 def test_format_version_bumped_for_csr():

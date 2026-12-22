@@ -46,6 +46,27 @@ from hyperspy.exceptions import (  # noqa: E402
 )
 from hyperspy.misc.test_utils import sanitize_dict as san_dict  # noqa: E402
 
+
+def xfail_zarr3_ragged(request, file):
+    """Ragged arrays of mixed shapes or dtypes need zarr 2 object codecs.
+
+    Under zarr 3 the zspy writer must refuse them with NotImplementedError;
+    strict, so these start failing once that is lifted.
+    """
+    try:
+        from rsciio.zspy._compat import ZARR_V3
+    except ImportError:
+        return
+    if ZARR_V3 and str(file).endswith("zspy"):
+        request.applymarker(
+            pytest.mark.xfail(
+                raises=NotImplementedError,
+                strict=True,
+                reason="ragged arrays not CSR-encodable need zarr<3 for zspy",
+            )
+        )
+
+
 from rsciio._hierarchical import get_signal_chunks  # noqa: E402
 
 TEST_DATA_PATH = Path(__file__).parent / "data" / "hspy"
@@ -983,8 +1004,9 @@ def test_save_ragged_dim(tmp_path, file, nav_dim, lazy):
 @zspy_marker
 def test_save_ragged_array_csr_lazy_read(tmp_path, file):
     # A uniform-trailing-shape numeric ragged array (e.g. one (N_i, 2) array
-    # of vectors per position) is written using the dense CSR encoding.
-    # Written eagerly, it must still be readable back lazily.
+    # of vectors per position) is written using the dense CSR encoding
+    # (see `flatten_to_csr`). Written eagerly, it must still be
+    # readable back lazily.
     rng = np.random.default_rng(0)
     nav_shape = (7, 5)
     data = np.empty(nav_shape, dtype=object)
@@ -1087,7 +1109,8 @@ def test_save_ragged_array_csr_all_empty(tmp_path, file):
 
 
 @zspy_marker
-def test_save_ragged_array_csr_fallback(tmp_path, file):
+def test_save_ragged_array_csr_fallback(tmp_path, file, request):
+    xfail_zarr3_ragged(request, file)
     # Ragged arrays with heterogeneous per-cell shapes don't fit the CSR
     # encoding and must still round-trip through the generic (per-cell
     # object-dtype) fallback encoding.
@@ -1171,7 +1194,8 @@ def test_rewrite_csr_key_clears_stale_state(tmp_path, file):
 
 
 @zspy_marker
-def test_rewrite_csr_key_with_heterogeneous_ragged(tmp_path, file):
+def test_rewrite_csr_key_with_heterogeneous_ragged(tmp_path, file, request):
+    xfail_zarr3_ragged(request, file)
     # Overwriting a CSR-encoded key with ragged data that only the generic
     # encoding can represent must succeed: the existing dense dataset has a
     # different shape, so it has to be deleted and recreated.
@@ -1213,13 +1237,14 @@ def test_ragged_dataset_error_retry_is_bounded(tmp_path, file, monkeypatch):
     assert len(calls) <= 4
 
 
-def test_rewrite_csr_string_key_with_numeric_ragged(tmp_path):
+def test_rewrite_csr_string_key_with_numeric_ragged(request, tmp_path):
     # zspy stores ragged strings as CSR with a string codec. Rewriting the key
     # with ragged numbers of the same shape and dtype (object, (2,)) used to
     # reuse that array and its string codec, which can't store the numbers.
     strings = np.empty((2,), dtype=object)
     strings[0], strings[1] = "ab", "c"
     numbers = _ragged([(1, 3), (2, 2)])
+    xfail_zarr3_ragged(request, "test.zspy")
 
     with _scratch_group(tmp_path / "test.zspy", "test.zspy") as (
         writer,

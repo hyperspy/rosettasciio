@@ -19,12 +19,11 @@
 import json
 import logging
 import zipfile
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping
 
 import numcodecs
 import numpy as np
 import zarr
-from zarr.n5 import compressor_config_to_zarr
 
 from rsciio._docstrings import (
     CHUNKS_DOC,
@@ -34,12 +33,30 @@ from rsciio._docstrings import (
     SHOW_PROGRESSBAR_DOC,
     SIGNAL_DOC,
 )
-from rsciio._hierarchical import HierarchicalReader, HierarchicalWriter, version
+from rsciio._hierarchical import (
+    HierarchicalReader,
+    HierarchicalWriter,
+    csr_cells,
+    version,
+)
 from rsciio.utils._array import is_dask_array
 from rsciio.utils._context_manager import get_progress_bar_context_manager
+from rsciio.zspy._compat import (
+    BUFFERED_STORES,
+    N5_STORE_TYPES,
+    STORE_TYPES,
+    ZARR_V3,
+    LegacyAwareGroup,
+    LegacyObjectArray,
+    decode_array_metadata,
+    is_format_3_store,
+    legacy_object_codec,
+    normalize_storage_path,
+    open_read_store,
+    raw_store,
+)
 
 _logger = logging.getLogger(__name__)
-
 
 # -----------------------
 # File format description
@@ -74,8 +91,8 @@ class ZspyReader(HierarchicalReader):
 
     def __init__(self, file):
         super().__init__(file)
-        self.Dataset = zarr.Array
-        self.Group = zarr.Group
+        self.Dataset = (zarr.Array, LegacyObjectArray)
+        self.Group = (zarr.Group, LegacyAwareGroup)
 
 
 class ZspyWriter(HierarchicalWriter):
@@ -83,9 +100,101 @@ class ZspyWriter(HierarchicalWriter):
     _file_type = "zspy"
     _unicode_kwds = dict(dtype=str)
 
+    # zarr 3 has no object codecs, so ragged arrays must use CSR there.
+    _compute_lazy_ragged = ZARR_V3
+
     def __init__(self, file, signal, expg, **kwargs):
         super().__init__(file, signal, expg, **kwargs)
         self.Dataset = zarr.Array
+
+    # Ragged strings are stored as CSR with a ``vlen-utf8`` values array: a
+    # codec zarr 2 and zarr 3 both read, unlike ``MsgPack``.
+    _csr_strings = True
+
+    @classmethod
+    def _write_csr_strings(cls, group, values, key, chunks, **kwds):
+        if key in group:
+            del group[key]
+        if ZARR_V3:
+            # In zarr format 2, zarr 3 writes `str` with the same `vlen-utf8`
+            # codec as zarr 2.
+            kwds = dict(kwds, chunks=chunks if chunks is not None else True)
+            dset = group.create_array(
+                name=key, shape=values.shape, dtype=str, **cls._zarr3_array_kwds(kwds)
+            )
+            dset[...] = values
+            return
+        group.create_dataset(
+            key,
+            data=values,
+            dtype=object,
+            object_codec=numcodecs.VLenUTF8(),
+            chunks=chunks if chunks is not None else True,
+            **kwds,
+        )
+
+    @staticmethod
+    def _zarr3_array_kwds(kwds):
+        """Translate zarr 2 array-creation keywords to zarr 3's spelling.
+
+        Files are written as zarr format 2, whose codec pipeline takes
+        classic numcodecs codecs, so ``compressor`` is passed through as is.
+        """
+        kwds = dict(kwds)
+        if kwds.get("compressor") == "default":
+            # zarr 2's sentinel for "use zarr's default compressor".
+            kwds.pop("compressor")
+        if "compressor" in kwds:
+            compressor = kwds.pop("compressor")
+            if compressor is not None and not isinstance(
+                compressor, numcodecs.abc.Codec
+            ):
+                # zarr 3 codecs (e.g. ``zarr.codecs.ZstdCodec``) only apply to
+                # zarr format 3, which zspy does not write. Fail rather than
+                # silently fall back to zarr's default compressor.
+                raise TypeError(
+                    "`compressor` must be a numcodecs codec (e.g. "
+                    f"`numcodecs.Blosc()`) or None, not {type(compressor)!r}."
+                )
+            kwds["compressors"] = None if compressor is None else [compressor]
+        if kwds.get("chunks") is True:
+            # h5py spells "pick chunks for me" as True, zarr 3 as "auto".
+            kwds["chunks"] = "auto"
+        # Keep the nested chunk layout (``0/0/0``) that zarr 2's
+        # NestedDirectoryStore writes, rather than one flat directory of
+        # ``0.0.0`` files per array.
+        kwds.setdefault("chunk_key_encoding", {"name": "v2", "separator": "/"})
+        return kwds
+
+    @classmethod
+    def _require_dataset(cls, group, key, **kwds):
+        if not ZARR_V3:
+            return group.require_dataset(key, **kwds)
+        # zarr 3 renamed `require_dataset` to `require_array`. `exact` must be
+        # kept: without it zarr 3 reuses an existing array whenever the new
+        # dtype can be cast to it, silently truncating the data written.
+        return group.require_array(name=key, **cls._zarr3_array_kwds(kwds))
+
+    @classmethod
+    def _create_dataset(cls, group, key, data=None, **kwds):
+        if not ZARR_V3:
+            return group.create_dataset(key, data=data, **kwds)
+        kwds = cls._zarr3_array_kwds(kwds)
+        if data is not None:
+            kwds.setdefault("shape", data.shape)
+            kwds.setdefault("dtype", data.dtype)
+        dset = group.create_array(name=key, **kwds)
+        if data is not None:
+            dset[...] = data
+        return dset
+
+    @staticmethod
+    def _prepare_attr(value):
+        # zarr 3 serialises attributes with the stdlib json encoder, which
+        # rejects numpy scalars that zarr 2 accepted.
+        if ZARR_V3 and isinstance(value, np.generic):
+            return value.item()
+        return value
 
     @staticmethod
     def _get_object_dset(group, data, key, chunks, dtype=None, **kwds):
@@ -95,6 +204,19 @@ class ZspyWriter(HierarchicalWriter):
         calculating the chunks for a ragged array is not supported. See
         https://github.com/hyperspy/rosettasciio/issues/168 for more details.
         """
+        if ZARR_V3:
+            # Ragged arrays whose cells are numeric arrays sharing a trailing
+            # shape (markers, diffraction vectors) never get here: they are
+            # written with the CSR encoding. What is left needs zarr 2's
+            # object codecs, which zarr 3 does not have.
+            raise NotImplementedError(
+                f"The ragged array {key!r} cannot be saved to zspy with zarr 3: "
+                "its cells are not numeric or string arrays sharing one dtype "
+                "and trailing shape (for example mixed shapes or dtypes, or "
+                "other Python objects), which needs the zarr 2 object codecs "
+                "`VLenArray`/`MsgPack`. Install "
+                "`zarr<3` to save this signal, or save it as `.hspy` instead."
+            )
         if not is_dask_array(data):
             chunks = data.shape
         these_kwds = kwds.copy()
@@ -179,6 +301,53 @@ def _consolidate_metadata(store):
         zarr.convenience.consolidate_metadata(store)
 
 
+def _prepare_ragged_zarr3(obj, path="", skip=()):
+    """Compute lazy ragged arrays and find the first one CSR cannot encode.
+
+    Returns ``(obj, unsaveable_path)``. Lazy ragged arrays are computed here,
+    before the store is opened, so the check also covers them; the computed
+    arrays are returned in place of the lazy ones so that they are not
+    computed a second time when written. Containers that hold a computed
+    array are copied: the caller's dictionary is left as it was. Paths in
+    ``skip`` are neither computed nor checked.
+    """
+    if path in skip:
+        return obj, None
+    if isinstance(obj, dict):
+        new = None
+        for key, value in obj.items():
+            child, found = _prepare_ragged_zarr3(
+                value, f"{path}/{key}" if path else str(key), skip
+            )
+            if found is not None:
+                return obj, found
+            if child is not value:
+                if new is None:
+                    new = dict(obj)
+                new[key] = child
+        return (obj if new is None else new), None
+    if isinstance(obj, (list, tuple)):
+        new = None
+        for i, value in enumerate(obj):
+            child, found = _prepare_ragged_zarr3(value, f"{path}/{i}", skip)
+            if found is not None:
+                return obj, found
+            if child is not value:
+                if new is None:
+                    new = list(obj)
+                new[i] = child
+        if new is None:
+            return obj, None
+        return (tuple(new) if isinstance(obj, tuple) else new), None
+    if (isinstance(obj, np.ndarray) or is_dask_array(obj)) and obj.dtype == object:
+        data = obj.compute() if is_dask_array(obj) else obj
+        cells, _, _ = csr_cells(data, strings=ZspyWriter._csr_strings)
+        if cells is None:
+            return obj, path
+        return data, None
+    return obj, None
+
+
 def file_writer(
     filename,
     signal,
@@ -252,7 +421,25 @@ def file_writer(
     if not isinstance(write_dataset, bool):
         raise ValueError("`write_dataset` argument must a boolean.")
 
-    if isinstance(filename, MutableMapping):
+    if ZARR_V3:
+        # Opening the store for writing wipes an existing file, so refuse
+        # ragged data zarr 3 cannot write before touching anything.
+        # The main data is not written when ``write_dataset=False``.
+        signal, unsaveable = _prepare_ragged_zarr3(
+            signal, skip=() if write_dataset else ("data",)
+        )
+        if unsaveable is not None:
+            raise NotImplementedError(
+                f"The ragged array {unsaveable!r} cannot be saved to zspy with "
+                "zarr 3: its cells are not numeric or string arrays sharing one "
+                "dtype and trailing shape (for example mixed shapes or dtypes, "
+                "or other Python objects), which needs the zarr 2 object codecs "
+                "`VLenArray`/`MsgPack`. "
+                "Install `zarr<3` to save this signal, or save it as `.hspy` "
+                "instead. Nothing was written."
+            )
+
+    if isinstance(filename, STORE_TYPES):
         # a store is passed for the filename
         store = filename
         if store_type is not None:
@@ -262,9 +449,22 @@ def file_writer(
             )
     else:
         if store_type in ["local", None]:
-            store = zarr.storage.NestedDirectoryStore(filename)
+            if ZARR_V3:
+                # `NestedDirectoryStore` is v2-only. The mode is set by the
+                # `zarr.open_group(store=store, mode=mode)` call below, and
+                # `LocalStore` takes no `mode` argument.
+                store = zarr.storage.LocalStore(filename)
+            else:
+                store = zarr.storage.NestedDirectoryStore(filename)
         elif store_type == "zip":
-            store = zarr.storage.ZipStore(filename)
+            if ZARR_V3:
+                # zarr 3's ZipStore defaults to read-only, so the mode has to
+                # be given up front rather than only to `open_group` below.
+                store = zarr.storage.ZipStore(
+                    filename, mode="w" if write_dataset else "a"
+                )
+            else:
+                store = zarr.storage.ZipStore(filename)
         else:
             raise ValueError(
                 "The `store_type` argument must be one of 'local' or 'zip'."
@@ -275,7 +475,15 @@ def file_writer(
     _logger.debug(f"File mode: {mode}")
     _logger.debug(f"Zarr store: {store}")
 
-    f = zarr.open_group(store=store, mode=mode)
+    if ZARR_V3:
+        # Keep writing the zarr *format* version 2 even when running zarr 3.
+        # zarr 3 defaults to writing format 3, which zarr 2 cannot open at
+        # all -- a file saved after upgrading would be unreadable by anyone
+        # still on zarr 2. zarr 3 reads format 2 happily, so pinning the
+        # format keeps files interchangeable in both directions.
+        f = zarr.open_group(store=store, mode=mode, zarr_format=2)
+    else:
+        f = zarr.open_group(store=store, mode=mode)
     f.attrs["file_format"] = "ZSpy"
     f.attrs["file_format_version"] = version
     exps = f.require_group("Experiments")
@@ -308,10 +516,11 @@ def file_writer(
                 "storage will require more HTTP requests."
             )
 
-    if isinstance(store, (zarr.ZipStore, zarr.DBMStore, zarr.LMDBStore)):
+    if BUFFERED_STORES and isinstance(store, BUFFERED_STORES):
         if close_file:
             store.close()
-        else:
+        elif hasattr(store, "flush"):
+            # zarr 3 stores have no `flush`; the data is already written.
             store.flush()
 
 
@@ -336,9 +545,33 @@ class _UnsafeCodecError(ValueError):
         )
 
 
+def _open_zspy_group(store, legacy, **kwds):
+    """Open the validated store with the installed zarr.
+
+    ``legacy`` maps the paths of zarr 2 object-codec (ragged) arrays to their
+    metadata; it is only non-empty under zarr 3, which cannot open them.
+    """
+    if not ZARR_V3:
+        return zarr.open(store, **kwds)
+    path = kwds.pop("path", None)
+    # Always read zarr format 2: rsciio never writes format 3, and
+    # restricting it here means only metadata the preflight checked is used.
+    kwds["zarr_format"] = 2
+    # zarr 3 reads consolidated metadata (.zmetadata) by default. The
+    # preflight scans it too, but zarr 3 cannot build a group whose
+    # consolidated metadata lists a legacy object array, so skip it then.
+    kwds.setdefault("use_consolidated", False if legacy else None)
+    f = zarr.open_group(store, path=path, **kwds)
+    if legacy:
+        f = LegacyAwareGroup(f, raw_store(store), normalize_storage_path(path), legacy)
+    return f
+
+
 def _normalize_zspy_store(store, mode, storage_options=None):
     """Normalize a Zarr store exactly once for validation and opening."""
-    if getattr(store, "_store_version", 2) != 2:
+    if ZARR_V3:
+        return open_read_store(store, mode, storage_options)
+    if is_format_3_store(store):
         raise ValueError("The ZSPY reader only supports Zarr format 2 stores.")
     normalize = getattr(zarr.storage, "normalize_store_arg", None)
     if normalize is not None:
@@ -347,7 +580,7 @@ def _normalize_zspy_store(store, mode, storage_options=None):
         store = zarr.creation.normalize_store_arg(
             store, clobber=True, storage_options=storage_options, mode=mode
         )
-    if getattr(store, "_store_version", 2) != 2:
+    if is_format_3_store(store):
         raise ValueError("The ZSPY reader only supports Zarr format 2 stores.")
     return store
 
@@ -400,7 +633,8 @@ def _iter_candidate_arrays(keys, store, selected_path):
     # A set gives the chunk descendant check constant-time membership;
     # the final sort still orders the candidates.
     members = set(keys)
-    n5_store = isinstance(store, (zarr.N5Store, zarr.N5FSStore))
+    n5_store = bool(N5_STORE_TYPES) and isinstance(store, N5_STORE_TYPES)
+    raw = raw_store(store)
     normalize = bool(getattr(store, "normalize_keys", False))
     candidates = []
 
@@ -415,6 +649,9 @@ def _iter_candidate_arrays(keys, store, selected_path):
         )
 
     for key in keys:
+        if key == ".zmetadata" or key.endswith("/.zmetadata"):
+            candidates.extend(_consolidated_candidates(raw, key, selected))
+            continue
         array_path = _logical_array_path(key)
         if array_path is not None:
             origin = "n5_zarray" if n5_store else "zarray"
@@ -441,15 +678,17 @@ def _iter_candidate_arrays(keys, store, selected_path):
             if origin == "n5_zarray":
                 # Bypass the N5 adapter's translation to inspect raw bytes.
                 if isinstance(store, zarr.N5FSStore):
-                    raw = store.map[key]
+                    raw_bytes = store.map[key]
                 else:
-                    raw = zarr.storage.NestedDirectoryStore.__getitem__(store, key)
+                    raw_bytes = zarr.storage.NestedDirectoryStore.__getitem__(
+                        store, key
+                    )
             else:
-                raw = store[key]
+                raw_bytes = raw[key]
             # Always parse with the stdlib boundary: handing bytes to
             # Zarr/numcodecs would route them through NumPy and codecs before
             # the codec decision this preflight makes.
-            item["raw"] = _parse_raw_metadata(raw)
+            item["raw"] = _parse_raw_metadata(raw_bytes)
         except Exception as exc:
             reason = (
                 "could not determine N5 array metadata"
@@ -470,6 +709,48 @@ def _iter_candidate_arrays(keys, store, selected_path):
     return sorted(candidates, key=lambda item: (item["path"], item["key"]))
 
 
+def _consolidated_candidates(raw, key, selected):
+    """Yield the array documents held in a consolidated ``.zmetadata``.
+
+    zarr 3 opens arrays from consolidated metadata by default, so those
+    copies are what it would decode with and must pass the same checks as
+    each array's own ``.zarray``.
+    """
+    prefix = key[: -len(".zmetadata")]
+    try:
+        document = _parse_raw_metadata(raw[key])
+        entries = document["metadata"]
+        if not isinstance(entries, Mapping):
+            raise TypeError("'metadata' is not a mapping")
+    except Exception as exc:
+        error = _malformed_metadata_error(
+            prefix.rstrip("/"), "could not read consolidated metadata"
+        )
+        error.__cause__ = exc
+        error.__suppress_context__ = True
+        yield {
+            "path": prefix.rstrip("/"),
+            "key": key,
+            "origin": "consolidated",
+            "raw": None,
+            "problem": error,
+            "group": False,
+        }
+        return
+    for member, metadata in entries.items():
+        array_path = _logical_array_path(f"{prefix}{member}")
+        if array_path is None or not selected(array_path):
+            continue
+        yield {
+            "path": array_path,
+            "key": f"{key}:{member}",
+            "origin": "consolidated",
+            "raw": metadata,
+            "problem": None,
+            "group": False,
+        }
+
+
 def _n5_compressor_config(compression, array_path):
     """Return the codec config Zarr will build for an N5 compression mapping."""
     if not isinstance(compression, Mapping):
@@ -484,6 +765,9 @@ def _n5_compressor_config(compression, array_path):
     # Zarr's converter applies a supplied "id" last, so a mapping such as
     # {"type": "unused", "id": "pickle"} surfaces as id "pickle" here instead
     # of being normalized away into a harmless-looking type name.
+    # N5 stores only exist in zarr 2.
+    from zarr.n5 import compressor_config_to_zarr
+
     return compressor_config_to_zarr(compression)
 
 
@@ -611,7 +895,7 @@ def _inspect_array_metadata(metadata, array_path):
 def _decode_array_metadata(metadata, array_path):
     """Decode dtype and fill with Zarr, keeping the array path on failure."""
     try:
-        zarr.meta.decode_array_metadata(json.dumps(metadata))
+        decode_array_metadata(metadata)
     except Exception as exc:
         raise ValueError(
             "Malformed ZSPY array metadata for "
@@ -659,8 +943,12 @@ def _inspect_n5_metadata(metadata, array_path):
 
 
 def _validate_zspy_codecs(store, path=None):
-    """Reject Pickle codecs using the selected raw metadata only."""
-    selected_path = zarr.util.normalize_storage_path(path)
+    """Reject Pickle codecs using the selected raw metadata only.
+
+    Returns the zarr 2 object-codec (ragged) arrays that zarr 3 cannot open,
+    as ``{array path: metadata}``; always empty under zarr 2.
+    """
+    selected_path = normalize_storage_path(path)
     normalize = bool(getattr(store, "normalize_keys", False))
     if normalize:
         # A normalizing store lowercases its lookups, not the keys on
@@ -675,7 +963,7 @@ def _validate_zspy_codecs(store, path=None):
         # to hold every chunk key of a large store in memory.
         keys = [
             key
-            for key in (str(k) for k in store.keys())
+            for key in (str(k) for k in raw_store(store).keys())
             if not prefix or (key.lower() if normalize else key).startswith(prefix)
         ]
     except Exception as exc:
@@ -699,6 +987,11 @@ def _validate_zspy_codecs(store, path=None):
         else:
             _inspect_array_metadata(item["raw"], item["path"])
             _decode_array_metadata(item["raw"], item["path"])
+    return {
+        item["path"]: item["raw"]
+        for item in candidates
+        if item["origin"] == "zarray" and legacy_object_codec(item["raw"])
+    }
 
 
 def file_reader(filename, lazy=False, **kwds):
@@ -717,7 +1010,7 @@ def file_reader(filename, lazy=False, **kwds):
     """
     # check that this is a not zarr store before checking if it is a zip file
     owns_zip_store = False
-    if not isinstance(filename, MutableMapping) and zipfile.is_zipfile(filename):
+    if not isinstance(filename, STORE_TYPES) and zipfile.is_zipfile(filename):
         filename = zarr.storage.ZipStore(filename, mode="r")
         owns_zip_store = True
 
@@ -729,13 +1022,15 @@ def file_reader(filename, lazy=False, **kwds):
             )
 
         # if lazy is True, we need to open the file in read/write mode
-        # to be able to write later
-        kwds.setdefault("mode", "r+" if lazy else "r")
+        # to be able to write later. zarr 3's ZipStore is read-only once
+        # opened for reading, so it is always read with mode "r".
+        read_only_zip = ZARR_V3 and isinstance(filename, zarr.storage.ZipStore)
+        kwds.setdefault("mode", "r+" if lazy and not read_only_zip else "r")
 
         storage_options = kwds.pop("storage_options", None)
         store = _normalize_zspy_store(filename, kwds["mode"], storage_options)
-        _validate_zspy_codecs(store, kwds.get("path"))
-        f = zarr.open(store, **kwds)
+        legacy = _validate_zspy_codecs(store, kwds.get("path"))
+        f = _open_zspy_group(store, legacy, **kwds)
         to_return = ZspyReader(f).read(lazy=lazy)
         completed = True
     except Exception:

@@ -67,6 +67,11 @@ jobs:
             HYPERSPY_VERSION: 'release'
           - os: ubuntu
             os_version: latest
+            PYTHON_VERSION: '3.13'
+            LABEL: '-zarr2'
+            HYPERSPY_VERSION: 'release'
+          - os: ubuntu
+            os_version: latest
             PYTHON_VERSION: '3.14t'
             LABEL: '-hyperspy-minimum'
             HYPERSPY_VERSION: 'dev'
@@ -180,6 +185,14 @@ jobs:
         if: ${{ ! contains(matrix.LABEL, 'oldest') }}
         run: |
           pip uninstall -y pyUSID
+
+      - name: Install zarr 2
+        # The zspy extra allows zarr 2 and 3, so every other job resolves to
+        # zarr 3. zarr 2 and 3 can't be installed side by side, so zarr 2 gets
+        # its own matrix leg to keep the zarr 2 code paths tested.
+        if: contains(matrix.LABEL, 'zarr2')
+        run: |
+          pip install "zarr>=2.18,<3"
 
       - name: Install oldest supported version
         if: contains(matrix.LABEL, 'oldest')

@@ -115,7 +115,7 @@ class TestZspy:
         # A numeric ragged array with a uniform trailing shape (e.g. one
         # (N_i, 2) array of vectors per position) must be written with the
         # dense CSR (values + offsets) encoding, not the generic per-cell
-        # object-dtype encoding -- see ZARR_V3_PLAN.md "Phase 3b".
+        # object-dtype encoding.
         filename = tmp_path / "testfile.zspy"
         rng = np.random.default_rng(0)
         data = np.empty((4, 3), dtype=object)

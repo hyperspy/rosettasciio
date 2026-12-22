@@ -983,9 +983,8 @@ def test_save_ragged_dim(tmp_path, file, nav_dim, lazy):
 @zspy_marker
 def test_save_ragged_array_csr_lazy_read(tmp_path, file):
     # A uniform-trailing-shape numeric ragged array (e.g. one (N_i, 2) array
-    # of vectors per position) is written using the dense CSR encoding
-    # (see ZARR_V3_PLAN.md "Phase 3b"). Written eagerly, it must still be
-    # readable back lazily.
+    # of vectors per position) is written using the dense CSR encoding.
+    # Written eagerly, it must still be readable back lazily.
     rng = np.random.default_rng(0)
     nav_shape = (7, 5)
     data = np.empty(nav_shape, dtype=object)
@@ -1212,6 +1211,105 @@ def test_ragged_dataset_error_retry_is_bounded(tmp_path, file, monkeypatch):
 
     # At most two attempts, each creating at most the data and shapes datasets.
     assert len(calls) <= 4
+
+
+def test_rewrite_csr_string_key_with_numeric_ragged(tmp_path):
+    # zspy stores ragged strings as CSR with a string codec. Rewriting the key
+    # with ragged numbers of the same shape and dtype (object, (2,)) used to
+    # reuse that array and its string codec, which can't store the numbers.
+    strings = np.empty((2,), dtype=object)
+    strings[0], strings[1] = "ab", "c"
+    numbers = _ragged([(1, 3), (2, 2)])
+
+    with _scratch_group(tmp_path / "test.zspy", "test.zspy") as (
+        writer,
+        reader_cls,
+        group,
+    ):
+        writer.overwrite_dataset(group, strings, "data", show_progressbar=False)
+        writer.overwrite_dataset(group, numbers, "data", show_progressbar=False)
+        assert "_ragged_encoding" not in group["data"].attrs
+
+        out = _read_back(reader_cls, group, "data")
+        for index in np.ndindex(numbers.shape):
+            np.testing.assert_allclose(numbers[index], out[index])
+
+
+def test_ragged_maxshape_keeps_generic_encoding(tmp_path):
+    # `maxshape` describes the ragged array, not the 2-D CSR values array, so
+    # passing it must keep the generic encoding instead of failing in h5py.
+    data = _ragged([(2, 2), (3, 2)])
+    with _scratch_group(tmp_path / "test.hspy", "test.hspy") as (
+        writer,
+        reader_cls,
+        group,
+    ):
+        writer.overwrite_dataset(
+            group, data, "data", maxshape=(None,), show_progressbar=False
+        )
+        assert "_ragged_encoding" not in group["data"].attrs
+        out = _read_back(reader_cls, group, "data")
+        for index in np.ndindex(data.shape):
+            np.testing.assert_allclose(data[index], out[index])
+
+
+@zspy_marker
+def test_csr_read_across_several_blocks(tmp_path, file, monkeypatch):
+    # Small values chunks and many target blocks split the read into several
+    # dask blocks, so each block's slice of `values` and its shifted offsets
+    # are used, with empty cells next to the block boundaries.
+    import rsciio._hierarchical as hierarchical
+
+    rng = np.random.default_rng(1)
+    nav_shape = (6, 4)
+    data = np.empty(nav_shape, dtype=object)
+    for n, index in enumerate(np.ndindex(nav_shape)):
+        rows = 0 if n % 4 in (0, 3) else int(rng.integers(1, 4))
+        data[index] = rng.random((rows, 2))
+
+    monkeypatch.setattr(hierarchical, "_CSR_TARGET_BLOCKS", 1000)
+    with _scratch_group(tmp_path / file, file) as (writer, reader_cls, group):
+        monkeypatch.setattr(writer, "target_size", 32)
+        writer.overwrite_dataset(group, data, "data", show_progressbar=False)
+        assert group["data"].attrs["_ragged_encoding"] == "csr"
+
+        reader = object.__new__(reader_cls)
+        lazy = reader._read_array(group, "data")
+        assert lazy.numblocks[0] > 1
+        out = lazy.compute()
+        later = lazy[4:].compute()
+        for index in np.ndindex(nav_shape):
+            np.testing.assert_array_equal(data[index], out[index])
+        for index in np.ndindex(later.shape):
+            np.testing.assert_array_equal(
+                data[(index[0] + 4,) + index[1:]], later[index]
+            )
+
+
+@zspy_marker
+@pytest.mark.parametrize(
+    "nav_shape, offsets",
+    [
+        ([10**12, 0], None),  # no cells, but a huge loop if trusted
+        ([3, 3], None),  # more cells than offsets
+        ([-2, 2], None),
+        (None, [0, 2, 1, 5]),  # decreasing
+        (None, [0, 1, 2, 4]),  # doesn't end at the number of rows
+    ],
+)
+def test_csr_reader_refuses_corrupt_layout(tmp_path, file, nav_shape, offsets):
+    # `_ragged_nav_shape` and the offsets come from the file, so the reader
+    # must check them against each other instead of trusting them.
+    with _scratch_group(tmp_path / file, file) as (writer, reader_cls, group):
+        writer.overwrite_dataset(
+            group, _ragged([(1,), (2,), (2,)]), "data", show_progressbar=False
+        )
+        if nav_shape is not None:
+            group["data"].attrs["_ragged_nav_shape"] = nav_shape
+        if offsets is not None:
+            group["_ragged_offsets_data"][:] = np.array(offsets)
+        with pytest.raises(ValueError, match="corrupt"):
+            _read_back(reader_cls, group, "data")
 
 
 @pytest.mark.parametrize(

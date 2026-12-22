@@ -107,8 +107,7 @@ def _decode_utf8(cell):
 # per-cell codec overhead entirely and lets `values` be chunked/compressed
 # like any ordinary array. Falls back to `flatten_data`/`unflatten_data` above
 # for anything that doesn't fit (heterogeneous shapes, mixed dtypes, and
-# ragged strings unless the backend opts in with ``_csr_strings``). See
-# ZARR_V3_PLAN.md, "Phase 3b".
+# ragged strings unless the backend opts in with ``_csr_strings``).
 #
 # Ragged strings: a backend that sets ``_csr_strings`` (zspy) stores ``values``
 # as a variable-length UTF-8 string array instead, so the cells need no
@@ -234,6 +233,36 @@ def unflatten_from_csr(values, offsets, nav_shape, scalar_cells=False):
                 cell = cell[0]
         new_data[i] = cell
     return new_data
+
+
+def _check_csr_layout(offsets, nav_shape, n_rows, key):
+    """
+    Check that CSR ``offsets`` match the navigation shape and the number of
+    rows in ``values``.
+
+    ``nav_shape`` and ``offsets`` come from the file, and the reader builds
+    one dask task per block of navigation rows from them, so a file whose
+    attributes disagree with its arrays must be refused, not trusted: it
+    would otherwise give wrong cells, or a huge graph from a tiny file.
+    """
+    if any(n < 0 for n in nav_shape):
+        n_cells = -1
+    else:
+        n_cells = int(np.prod(nav_shape, dtype=np.int64)) if nav_shape else 1
+    if offsets.shape != (n_cells + 1,):
+        raise ValueError(
+            f"Ragged dataset '{key}' is corrupt: its navigation shape "
+            f"{tuple(nav_shape)} doesn't match its {offsets.size} offsets."
+        )
+    if (
+        offsets[0] != 0
+        or offsets[-1] != n_rows
+        or (offsets.size > 1 and np.any(np.diff(offsets) < 0))
+    ):
+        raise ValueError(
+            f"Ragged dataset '{key}' is corrupt: its offsets don't index "
+            f"its {n_rows} rows of values."
+        )
 
 
 def get_signal_chunks(shape, dtype, signal_axes=None, target_size=1e6):
@@ -440,8 +469,11 @@ class HierarchicalReader:
         offsets = np.asarray(group[f"_ragged_offsets_{dataset_key}"][:])
         nav_shape = tuple(int(s) for s in values.attrs["_ragged_nav_shape"])
         scalar_cells = bool(values.attrs.get("_ragged_scalar_cells", False))
+        _check_csr_layout(offsets, nav_shape, values.shape[0], dataset_key)
         values_da = da.from_array(values, chunks=values.chunks)
 
+        if 0 in nav_shape:
+            return da.from_array(np.empty(nav_shape, dtype=object), chunks=nav_shape)
         if not nav_shape:
             block = dask.delayed(unflatten_from_csr)(
                 values_da[:], offsets, nav_shape, scalar_cells
@@ -951,15 +983,18 @@ class HierarchicalWriter:
         (e.g. a plain dense array read back as a ragged one). Sidecars from
         the encoding *not* used by this write would also linger as dead
         datasets in the file.
+
+        A CSR-encoded dataset is deleted outright: a reused CSR string
+        ``values`` array would keep its string codec, which can't store the
+        next write's cells even when shape and dtype match.
         """
         if key in group:
-            for attr in (
-                "_ragged_encoding",
-                "_ragged_nav_shape",
-                "_ragged_scalar_cells",
-            ):
-                if attr in group[key].attrs:
-                    del group[key].attrs[attr]
+            if "_ragged_encoding" in group[key].attrs:
+                del group[key]
+            else:
+                for attr in ("_ragged_nav_shape", "_ragged_scalar_cells"):
+                    if attr in group[key].attrs:
+                        del group[key].attrs[attr]
         for sidecar in (f"_ragged_offsets_{key}", f"_ragged_shapes_{key}"):
             if sidecar in group:
                 del group[sidecar]
@@ -1121,12 +1156,15 @@ class HierarchicalWriter:
             if not is_dask_array(data):
                 # Numeric ragged arrays with a uniform trailing shape (e.g.
                 # one (N_i, 2) array of vectors per navigation position) get a
-                # dense CSR (values + offsets) encoding instead -- see
-                # ZARR_V3_PLAN.md "Phase 3b". Lazy (dask-backed) ragged
-                # arrays keep using the generic per-cell encoding below; CSR
-                # write support for lazy input is a documented follow-up.
-                cells, trailing_shape, common_dtype = csr_cells(
-                    data, strings=cls._csr_strings
+                # dense CSR (values + offsets) encoding instead. Lazy
+                # (dask-backed) ragged arrays keep using the generic per-cell
+                # encoding below. `maxshape` describes the ragged array's
+                # shape, which the CSR `values` array doesn't have, so a
+                # write that asks for it keeps the generic encoding too.
+                cells, trailing_shape, common_dtype = (
+                    csr_cells(data, strings=cls._csr_strings)
+                    if "maxshape" not in kwds
+                    else (None, None, None)
                 )
                 if cells is not None:
                     cls._write_ragged_csr(

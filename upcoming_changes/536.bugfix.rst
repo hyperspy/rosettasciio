@@ -1,0 +1,1 @@
+Fix reading ragged arrays of non-ASCII strings from ``.hspy`` files, lazily loading ragged marker properties, and lazily saving ragged strings to ``.hspy``.

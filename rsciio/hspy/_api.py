@@ -23,6 +23,7 @@ import threading
 from pathlib import Path
 
 import h5py
+import numpy as np
 from packaging.version import Version
 
 from rsciio._docstrings import (
@@ -86,6 +87,16 @@ class HyperspyReader(HierarchicalReader):
         self.Group = h5py.Group
 
 
+class _DirectWriteTarget:
+    """``dask.array.store`` target writing blocks with ``write_direct``."""
+
+    def __init__(self, dset):
+        self.dset = dset
+
+    def __setitem__(self, key, value):
+        self.dset.write_direct(np.ascontiguousarray(value), dest_sel=key)
+
+
 class HyperspyWriter(HierarchicalWriter):
     """
     An object used to simplify and organize the process for
@@ -130,14 +141,24 @@ class HyperspyWriter(HierarchicalWriter):
                     )
                 # for performance reason, we write the data later, with all data
                 # at the same time in a single `dask.array.store` call
-            # "write_direct" doesn't play well with empty array
-            elif data_.flags.c_contiguous and data_.shape != (0,):
+            # "write_direct" doesn't play well with empty array -- on older
+            # h5py it divides by zero while broadcasting the selection. Any
+            # zero-size shape hits this, not just the 1-D `(0,)` case: the
+            # CSR encoding writes a `(0, D)` values buffer when every ragged
+            # cell is empty.
+            elif data_.flags.c_contiguous and data_.size != 0:
                 dset_.write_direct(data_)
             else:
                 dset_[:] = data_
         if is_dask_array(data[0]):
             import dask.array as da
 
+            # h5py's __setitem__ cannot write object arrays of variable-length
+            # cells (it fails to broadcast them); write_direct can.
+            dset = [
+                _DirectWriteTarget(d) if data_.dtype == object else d
+                for data_, d in zip(data, dset)
+            ]
             with get_progress_bar_context_manager(show_progressbar)():
                 # dask.array.store of tuple helps to merge task graphs and avoid computing twice
                 da.store(data, dset)

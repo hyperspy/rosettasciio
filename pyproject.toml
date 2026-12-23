@@ -108,7 +108,7 @@ tiff = [
 ]
 tofwerk = ["h5py>=3.8.0"]
 usid = ["pyUSID>=0.0.11"]
-zspy = ["zarr>=2,<3", "msgpack", "numcodecs>=0.15.2"]
+zspy = ["zarr>=2,!=3.0.*,<4", "msgpack", "numcodecs>=0.15.2"]  # zarr 3.0.x writes files zarr 2 cannot read
 tests = [
   "filelock",
   "pooch",
